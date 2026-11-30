@@ -2,6 +2,7 @@ import { RESEND_ENV_HINT, RESEND_SAVE_WARNING } from "./resend-ui-copy.js";
 import { COMPUTE_JOB_DEFAULT_WATCHDOG } from "./job-type-watchdog.js";
 import { runnerListenUrls } from "./listen-urls.js";
 import { dashboardStylesheet } from "./dashboard-styles.js";
+import { runnerIconHeadLinks, runnerLogoImg } from "./runner-icons.js";
 import {
   MAX_ACTIVE_JOBS_MAX,
   MAX_ACTIVE_JOBS_MIN,
@@ -39,12 +40,13 @@ export function setupUiHtml(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Runner Setup · PR Genie</title>
+  ${runnerIconHeadLinks()}
   ${dashboardStylesheet()}
 </head>
 <body class="min-h-screen overflow-x-hidden bg-zinc-950 text-zinc-100 antialiased">
   <main class="mx-auto max-w-lg overflow-x-hidden px-4 py-6">
   <p class="nav mb-3 text-sm"><a class="text-sky-400 hover:underline" href="/">← Dashboard</a></p>
-  <h1 class="text-xl font-semibold">Runner setup</h1>
+  <h1 class="flex items-center gap-2 text-xl font-semibold">${runnerLogoImg()}Runner setup</h1>
   <p class="meta text-sm text-zinc-400">${reachability}</p>
   <div class="panel mt-4 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
     <label class="block min-w-0">Bearer token (stored in this browser only)

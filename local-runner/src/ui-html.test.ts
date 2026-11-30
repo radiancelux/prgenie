@@ -18,6 +18,19 @@ function inlineScriptBodies(html: string): string[] {
   return bodies;
 }
 
+describe("runnerUiHtml branding", () => {
+  it("includes favicon links and the lamp logo in the header", () => {
+    const html = runnerUiHtml(8765, ["http://127.0.0.1:8765/"]);
+    assert.match(html, /rel="icon"[^>]*href="\/favicon-32\.png"/);
+    assert.match(html, /rel="icon"[^>]*href="\/favicon-64\.png"/);
+    assert.match(html, /rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/);
+    assert.match(
+      html,
+      /<h1 class="flex items-center gap-2 text-xl font-semibold tracking-tight">[\s\S]*src="\/favicon-64\.png"[\s\S]*PR Genie Local Runner<\/h1>/,
+    );
+  });
+});
+
 describe("runnerUiHtml inline scripts", () => {
   it("nests prompt file input inside the label with a dedicated label text span", () => {
     const html = runnerUiHtml(8765, ["http://127.0.0.1:8765/"]);

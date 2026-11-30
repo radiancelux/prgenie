@@ -88,6 +88,16 @@ await esbuild.build({
   define: {
     __DASHBOARD_CSS__: JSON.stringify(dashboardCss),
     __PRGENIE_RUNNER_VERSION__: JSON.stringify(runnerNpmPkg.version),
+    __RUNNER_ICON_32__: JSON.stringify(
+      readFileSync(path.join(root, "site/favicon-32.png")).toString("base64"),
+    ),
+    __RUNNER_ICON_64__: JSON.stringify(
+      readFileSync(path.join(root, "site/favicon-64.png")).toString("base64"),
+    ),
+    __RUNNER_ICON_180__: JSON.stringify(
+      readFileSync(path.join(root, "site/favicon-180.png")).toString("base64"),
+    ),
+    __RUNNER_ICON_SVG__: JSON.stringify(readFileSync(path.join(root, "site/favicon.svg"), "utf8")),
   },
 });
 

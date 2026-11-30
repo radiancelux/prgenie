@@ -20,6 +20,7 @@ import {
   ValidationError,
 } from "./settings-validation.js";
 import { BranchConflictError } from "./job-queue.js";
+import { runnerIconForPath } from "./runner-icons.js";
 import { runnerUiHtml } from "./ui-html.js";
 import { setupUiHtml } from "./setup-ui-html.js";
 import {
@@ -332,6 +333,16 @@ export function startHttpServer(
           setupUiHtml(config.port, runnerListenUrls(config.host, config.port), tokenFilePath),
         );
         return;
+      }
+
+      if (req.method === "GET") {
+        const icon = runnerIconForPath(path);
+        if (icon) {
+          guard.bytes(200, icon.body, icon.contentType, {
+            "Cache-Control": "public, max-age=86400",
+          });
+          return;
+        }
       }
 
       const needsAuth = path.startsWith("/api/") || path === "/mcp";
