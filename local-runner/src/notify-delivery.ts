@@ -183,13 +183,20 @@ export async function postWebhook(
     [TIMESTAMP_HEADER]: String(ts),
   };
   if (target.secret) headers[SIGNATURE_HEADER] = signWebhookBody(target.secret, ts, body);
+  // A referenced timer (not AbortSignal.timeout, whose timer is unref'd) so the attempt always
+  // settles: a stalled request with no live socket cannot let the process exit mid-attempt.
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`Webhook timeout after ${timeoutMs}ms`, "TimeoutError"));
+  }, timeoutMs);
   try {
     const res = await fetchImpl(target.url, {
       method: "POST",
       headers,
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS),
+      signal: controller.signal,
     });
     // Drain so the socket is released; the body is not trusted or stored beyond a short excerpt.
     const text = await res.text().catch(() => "");
@@ -210,5 +217,7 @@ export async function postWebhook(
       error: redactSecrets(errorText(err)).slice(0, 300),
       retryAfterMs: null,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import {
   isRetryableStatus,
   nextRetryDelayMs,
@@ -141,5 +142,29 @@ describe("postWebhook (#277)", () => {
     const slow = await postWebhook(target, {}, { ...opts, fetchImpl: hang, timeoutMs: 20 });
     assert.equal(!slow.ok && slow.retryable, true);
     assert.match(!slow.ok ? slow.error : "", /timeout/);
+  });
+
+  it("times out a real server that accepts but never answers", async () => {
+    const sockets = new Set<import("node:net").Socket>();
+    const server = http.createServer(() => {
+      /* never respond */
+    });
+    server.on("connection", (s) => sockets.add(s));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const started = Date.now();
+      const r = await postWebhook(
+        { url: `http://127.0.0.1:${port}/hook` },
+        {},
+        { ...opts, timeoutMs: 100 },
+      );
+      assert.equal(!r.ok && r.retryable, true);
+      assert.match(!r.ok ? r.error : "", /timeout/);
+      assert.ok(Date.now() - started < 5_000);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });
