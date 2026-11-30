@@ -10,6 +10,7 @@ import type {
 import { resolveCursorAgentBinary } from "../cursor-agent-cli.js";
 import { planCursorAgentSpawn } from "../agent-prompt-delivery.js";
 import { childProcessSpawnOptions } from "../spawn-options.js";
+import { jobProcessEnv } from "../job-env.js";
 import { binaryOnPath, escalatingKill } from "./driver-types.js";
 import { WATCHDOG_CHILD_GRACE_MS } from "../runner-policy.js";
 import {
@@ -40,7 +41,7 @@ async function runSpawnedCli(
       args,
       childProcessSpawnOptions({
         cwd: opts.cwd,
-        env: process.env,
+        env: jobProcessEnv(),
         stdio: [stdinMode, "pipe", "pipe"],
       }),
     );
@@ -211,7 +212,7 @@ export const localModelDriver: AgentDriver = {
       };
     }
 
-    const env = { ...process.env, OLLAMA_HOST: endpoint.replace(/\/$/, "") };
+    const env = { ...jobProcessEnv(), OLLAMA_HOST: endpoint.replace(/\/$/, "") };
     const args = ["run", opts.model, opts.prompt];
     let child: ChildProcess | null = null;
     const handle = escalatingKill(() => child, WATCHDOG_CHILD_GRACE_MS);

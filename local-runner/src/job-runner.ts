@@ -89,6 +89,25 @@ import {
   verifyInterrogateFindings,
 } from "./interrogate-review.js";
 import { arenaImplementEnabled } from "./arena-implement.js";
+import {
+  currentJobEnv,
+  runAfterAgentStageHook,
+  runWithJobEnv,
+  type JobEnvContext,
+} from "./job-env.js";
+import {
+  jobGhEnvOverlay,
+  listGhAccounts,
+  prepareJobGhConfigDir,
+  resolveGhIdentity,
+  restoreGlobalGhAccountIfChanged,
+  withGhAccountPromptRule,
+} from "./gh-identity.js";
+import {
+  isGitHubRemoteUrl,
+  repoOwnerNameFromPrUrl,
+  repoOwnerNameFromRemoteUrl,
+} from "./repo-display.js";
 import { runArenaBuildingStage } from "./arena-building.js";
 
 export type JobCallbacks = {
@@ -99,6 +118,8 @@ export type JobCallbacks = {
   watchdogTiming?: WatchdogTiming;
   /** Injectable pre-push CI gate (tests). Defaults to {@link runPrePushCiGate}. */
   prePushCiGate?: typeof runPrePushCiGate;
+  /** Injectable per-job gh identity setup (tests). Defaults to {@link prepareJobGhIdentity}. */
+  ghIdentity?: (config: RunnerConfig, job: JobRecord) => Promise<JobGhIdentitySetup>;
 };
 
 type WatchdogTiming = Pick<StageWatchdogOptions, "now" | "tickMs" | "childGraceMs">;
@@ -306,7 +327,10 @@ async function runAgentStage(
       };
       runner.on("line", onLine);
       try {
-        return await runner.run({ ...opts, model });
+        const prompt = currentJobEnv()?.ghAccount
+          ? withGhAccountPromptRule(opts.prompt)
+          : opts.prompt;
+        return await runner.run({ ...opts, prompt, model });
       } finally {
         runner.off("line", onLine);
         job.runtime = null;
@@ -314,6 +338,7 @@ async function runAgentStage(
     },
   );
 
+  await runAfterAgentStageHook();
   if (!wd.ok) {
     job.error = setJobError(job.error, `watchdog: ${wd.reason}`);
     return null;
@@ -598,7 +623,97 @@ function challengerBriefForJob(job: JobRecord): string {
   return isDocsJob(job) ? DOCS_INTERROGATE_CHALLENGER_SECTION : CODE_INTERROGATE_CHALLENGER_SECTION;
 }
 
+export type JobGhIdentitySetup =
+  | { kind: "none"; reason?: string }
+  | { kind: "ok"; ctx: JobEnvContext; finish: () => Promise<void> }
+  | { kind: "failed"; error: string };
+
+/** GitHub `owner/repo` for a job, from its clone URL, slug, PR URL, or the checkout's origin. */
+export async function jobGithubOwnerRepo(job: JobRecord): Promise<string | null> {
+  const remote = job.input.remote?.trim();
+  if (remote) return isGitHubRemoteUrl(remote) ? repoOwnerNameFromRemoteUrl(remote) : null;
+  const repoPath = job.input.repoPath?.trim();
+  if (repoPath) {
+    const origin = await defaultGit(repoPath, ["remote", "get-url", "origin"]);
+    const url = origin.code === 0 ? origin.stdout.trim() : "";
+    if (url) return isGitHubRemoteUrl(url) ? repoOwnerNameFromRemoteUrl(url) : null;
+  }
+  const slug = job.repoSlug?.trim();
+  if (slug?.includes("/")) return slug;
+  return repoOwnerNameFromPrUrl(job.prUrl);
+}
+
+/**
+ * Resolve the gh account for this job's repo and build its isolated env (#274). Dry runs and
+ * non-GitHub repos skip it; `PRGENIE_RUNNER_GH_IDENTITY=off` restores the old global behavior.
+ */
+export async function prepareJobGhIdentity(
+  config: RunnerConfig,
+  job: JobRecord,
+  log: (line: string) => Promise<void> = async () => undefined,
+): Promise<JobGhIdentitySetup> {
+  if (job.dryRun) return { kind: "none", reason: "dry run" };
+  if (/^(0|off|false)$/i.test(process.env.PRGENIE_RUNNER_GH_IDENTITY?.trim() ?? "")) {
+    return { kind: "none", reason: "PRGENIE_RUNNER_GH_IDENTITY=off" };
+  }
+  const ownerRepo = await jobGithubOwnerRepo(job);
+  if (!ownerRepo) return { kind: "none", reason: "not a GitHub repo" };
+  const settings = await loadSettings(config.dataDir);
+  const resolved = await resolveGhIdentity({ ownerRepo, accountsMap: settings.githubAccounts });
+  if (!resolved.ok) return { kind: "failed", error: resolved.error };
+  const configDir = await prepareJobGhConfigDir(config.dataDir, job.id);
+  const startActive = (await listGhAccounts()).active;
+  await log(
+    `[runner] GitHub: using gh account ${resolved.account} for ${ownerRepo} ` +
+      `(${resolved.source}${resolved.readOnly ? ", read-only: pushes will fail" : ""}); ` +
+      `job gh config isolated at ${configDir}`,
+  );
+  const restore = () => restoreGlobalGhAccountIfChanged(startActive, log).then(() => undefined);
+  return {
+    kind: "ok",
+    ctx: {
+      env: jobGhEnvOverlay(resolved.token, configDir, resolved.account),
+      ghAccount: resolved.account,
+      afterAgentStage: restore,
+    },
+    finish: restore,
+  };
+}
+
 export async function runJobLoop(
+  config: RunnerConfig,
+  job: JobRecord,
+  control: JobControl,
+  callbacks?: JobCallbacks,
+): Promise<void> {
+  const log = (line: string) => runnerLog(callbacks, job, line);
+  let setup: JobGhIdentitySetup;
+  try {
+    setup = callbacks?.ghIdentity
+      ? await callbacks.ghIdentity(config, job)
+      : await prepareJobGhIdentity(config, job, log);
+  } catch (err) {
+    setup = { kind: "failed", error: err instanceof Error ? err.message : String(err) };
+  }
+  if (setup.kind === "failed") {
+    job.error = setup.error;
+    await log(`[runner] job failed: ${setup.error}`).catch(() => undefined);
+    await setStage(config, job, "failed", control, callbacks);
+    await notify(config, job, `Job failed: ${job.input.branch}`, callbacks?.fetchImpl, "failed");
+    return;
+  }
+  if (setup.kind === "none") return runJobLoopInner(config, job, control, callbacks);
+  const { ctx, finish } = setup;
+  return runWithJobEnv(ctx, async () => {
+    try {
+      await runJobLoopInner(config, job, control, callbacks);
+    } finally {
+      await finish().catch(() => undefined);
+    }
+  });
+}
+
+async function runJobLoopInner(
   config: RunnerConfig,
   job: JobRecord,
   control: JobControl,

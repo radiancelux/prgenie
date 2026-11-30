@@ -428,6 +428,27 @@ export function validateJobTypesPatch(raw: unknown): Record<string, unknown> | u
   return raw as Record<string, unknown>;
 }
 
+const GITHUB_ACCOUNT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9._-]+)?$/;
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+
+/** `githubAccounts`: `{ "owner" | "owner/repo": "<gh login>" }` (#274). */
+export function validateGithubAccounts(raw: unknown): Record<string, string> {
+  if (raw === null) return {};
+  if (!isPlainObject(raw)) throw new ValidationError("githubAccounts must be an object");
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim();
+    if (!GITHUB_ACCOUNT_KEY_RE.test(key)) {
+      throw new ValidationError(`githubAccounts key "${k}" must be "owner" or "owner/repo"`);
+    }
+    if (typeof v !== "string" || !GITHUB_LOGIN_RE.test(v.trim())) {
+      throw new ValidationError(`githubAccounts["${key}"] must be a GitHub username`);
+    }
+    out[key] = v.trim();
+  }
+  return out;
+}
+
 /** Builds a SettingsPatch from a PATCH /api/settings body; throws ValidationError on bad input. */
 export function parseSettingsPatch(payload: Record<string, unknown>): SettingsPatch {
   const patch: SettingsPatch = {};
@@ -529,6 +550,9 @@ export function parseSettingsPatch(payload: Record<string, unknown>): SettingsPa
   }
   if (payload.arenaCandidates !== undefined) {
     patch.arenaCandidates = validateArenaCandidates(payload.arenaCandidates);
+  }
+  if (payload.githubAccounts !== undefined) {
+    patch.githubAccounts = validateGithubAccounts(payload.githubAccounts);
   }
   return patch;
 }

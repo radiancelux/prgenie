@@ -184,4 +184,83 @@ describe("post-build-pr", () => {
     assert.equal(res.ok, false);
     if (!res.ok) assert.match(res.error, /No commits between/i);
   });
+  it("adopts the agent's PR when create fails and the REST head lookup misses it (#274)", async () => {
+    const gh = ghImpl([
+      ghRoute((p) => p.includes("pulls") && p.includes("state=open"), {
+        code: 0,
+        stdout: "[]",
+        stderr: "",
+      }),
+      ghRoute((p) => p.includes("default_branch"), { code: 0, stdout: "main\n", stderr: "" }),
+      ghRoute((p) => p.includes("POST") && p.includes("pulls"), {
+        code: 1,
+        stdout: '{"message":"Validation Failed","status":"422"}',
+        stderr: "gh: Validation Failed (HTTP 422)",
+      }),
+      ghRoute((p) => p.startsWith("pr view b"), {
+        code: 0,
+        stdout: JSON.stringify({
+          number: 34,
+          url: "https://github.com/org/repo/pull/34",
+          state: "OPEN",
+        }),
+        stderr: "",
+      }),
+    ]);
+    const res = await createDraftPr("/wt", "b", "t", gh, { repoSlug: "org/repo" });
+    assert.deepEqual(res, {
+      ok: true,
+      pr: { url: "https://github.com/org/repo/pull/34", number: 34 },
+    });
+  });
+
+  it("adopts a PR URL printed in the create error (#274)", async () => {
+    const gh = ghImpl([
+      ghRoute((p) => p.includes("pulls") && p.includes("state=open"), {
+        code: 0,
+        stdout: "[]",
+        stderr: "",
+      }),
+      ghRoute((p) => p.includes("default_branch"), { code: 0, stdout: "main\n", stderr: "" }),
+      ghRoute((p) => p.includes("POST") && p.includes("pulls"), {
+        code: 1,
+        stdout: "",
+        stderr:
+          'a pull request for branch "b" into branch "main" already exists:\nhttps://github.com/org/repo/pull/7',
+      }),
+    ]);
+    const res = await createDraftPr("/wt", "b", "t", gh, { repoSlug: "org/repo" });
+    assert.deepEqual(res, {
+      ok: true,
+      pr: { url: "https://github.com/org/repo/pull/7", number: 7 },
+    });
+  });
+
+  it("does not adopt a closed PR and explains a 404 as a gh account problem (#274)", async () => {
+    const gh = ghImpl([
+      ghRoute((p) => p.includes("pulls") && p.includes("state=open"), {
+        code: 1,
+        stdout: '{"message":"Not Found","status":"404"}',
+        stderr: "gh: Not Found (HTTP 404)",
+      }),
+      ghRoute((p) => p.includes("default_branch"), { code: 0, stdout: "main\n", stderr: "" }),
+      ghRoute((p) => p.includes("POST") && p.includes("pulls"), {
+        code: 1,
+        stdout: '{"message":"Not Found","status":"404"}',
+        stderr: "gh: Not Found (HTTP 404)",
+      }),
+      ghRoute((p) => p.startsWith("pr view b"), {
+        code: 0,
+        stdout: JSON.stringify({
+          number: 3,
+          url: "https://github.com/org/repo/pull/3",
+          state: "CLOSED",
+        }),
+        stderr: "",
+      }),
+    ]);
+    const res = await createDraftPr("/wt", "b", "t", gh, { repoSlug: "org/repo" });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /404.*gh account/);
+  });
 });

@@ -100,6 +100,11 @@ export type RunnerSettings = {
   arenaImplement: boolean;
   /** Default N when arena is on (#250). */
   arenaCandidates: number;
+  /**
+   * gh account per GitHub owner or `owner/repo` (#274), e.g. `{"southline-tech": "ccc-radiancelux"}`.
+   * Unmapped repos auto-detect the first stored gh account with access.
+   */
+  githubAccounts: Record<string, string>;
 };
 
 export type DriverEntryPublic = Omit<DriverEntry, "apiKey"> & {
@@ -186,6 +191,7 @@ const DEFAULT: RunnerSettings = {
   interrogateReview: false,
   arenaImplement: false,
   arenaCandidates: BUILTIN_ARENA_CANDIDATES,
+  githubAccounts: {},
 };
 
 function parseNotifyEvents(raw: Partial<NotifyEventSettings> | undefined): NotifyEventSettings {
@@ -321,7 +327,19 @@ function parseSettings(raw: Partial<RunnerSettings>): RunnerSettings {
       ARENA_CANDIDATES_MIN,
       ARENA_CANDIDATES_MAX,
     ),
+    githubAccounts: parseGithubAccounts(raw.githubAccounts),
   };
+}
+
+/** Keeps only non-empty string → string entries; keys and values trimmed (#274). */
+export function parseGithubAccounts(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (key && typeof v === "string" && v.trim()) out[key] = v.trim();
+  }
+  return out;
 }
 
 async function migrateNotifyFile(dataDir: string): Promise<RunnerSettings | null> {
@@ -385,6 +403,8 @@ export type SettingsPatch = {
   interrogateReview?: boolean;
   arenaImplement?: boolean;
   arenaCandidates?: number;
+  /** Replaces the whole map (#274). */
+  githubAccounts?: Record<string, string>;
 };
 
 export class SettingsConflictError extends Error {
@@ -487,6 +507,10 @@ export async function saveSettings(dataDir: string, patch: SettingsPatch): Promi
       patch.arenaCandidates !== undefined
         ? validateArenaCandidates(patch.arenaCandidates)
         : current.arenaCandidates,
+    githubAccounts:
+      patch.githubAccounts !== undefined
+        ? parseGithubAccounts(patch.githubAccounts)
+        : current.githubAccounts,
   });
   await atomicWriteJson(runnerSettingsFile(dataDir), next);
   return next;

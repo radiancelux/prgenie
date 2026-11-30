@@ -8,6 +8,7 @@ import type { JobRecord } from "./types.js";
 import type { RunnerSettings } from "./settings.js";
 import { reviewerFinalText } from "./review-verdict.js";
 import { parseVerdictFromText } from "./github.js";
+import { jobProcessEnv } from "./job-env.js";
 
 export const PSTACK_INTERROGATE_ATTRIBUTION =
   'Adapted from pstack "Interrogate" (MIT, Copyright (c) 2026 Lauren Tan).';
@@ -266,7 +267,7 @@ export async function shellRunCommand(
         cwd,
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
-        env: process.env,
+        env: jobProcessEnv(),
         windowsHide: true,
       },
       (err, stdout, stderr) => {
