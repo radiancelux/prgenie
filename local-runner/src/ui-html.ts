@@ -1,6 +1,7 @@
 import { dashboardFormatBrowserScript } from "./dashboard-format.js";
 import { dashboardStylesheet } from "./dashboard-styles.js";
 import { RESEND_ENV_HINT, RESEND_SAVE_WARNING } from "./resend-ui-copy.js";
+import { runnerIconHeadLinks, runnerLogoImg } from "./runner-icons.js";
 import { streamJsonLogBrowserScript } from "./stream-json-log.js";
 
 export function runnerUiHtml(
@@ -17,12 +18,13 @@ export function runnerUiHtml(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PR Genie Local Runner</title>
+  ${runnerIconHeadLinks()}
   ${dashboardStylesheet()}
 </head>
 <body class="min-h-screen bg-zinc-950 text-zinc-100 antialiased">
   <a href="#main" class="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-sky-800 focus:px-3 focus:py-2">Skip to content</a>
   <main id="main" class="mx-auto max-w-6xl px-3 py-4 pb-10 sm:px-5">
-  <h1 class="text-xl font-semibold tracking-tight">PR Genie Local Runner</h1>
+  <h1 class="flex items-center gap-2 text-xl font-semibold tracking-tight">${runnerLogoImg()}PR Genie Local Runner</h1>
   <p class="meta text-sm leading-relaxed text-zinc-400">Runner dashboard · ${reachability} · <a class="text-sky-400 underline-offset-2 hover:underline" href="/setup">Setup</a></p>
   <div class="my-3 flex w-full flex-wrap items-end gap-2">
     <label class="block w-full text-sm text-zinc-400 sm:flex-1">Bearer token

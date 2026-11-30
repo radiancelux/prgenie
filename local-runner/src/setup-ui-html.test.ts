@@ -31,6 +31,15 @@ function mcpDescriptionBlob(): string {
 describe("setup UI html (#145)", () => {
   const html = setupUiHtml(9475, ["http://127.0.0.1:9475/"]);
 
+  it("includes favicon links and the lamp logo in the header", () => {
+    assert.match(html, /rel="icon"[^>]*href="\/favicon-32\.png"/);
+    assert.match(html, /rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/);
+    assert.match(
+      html,
+      /<h1 class="flex items-center gap-2 text-xl font-semibold">[\s\S]*src="\/favicon-64\.png"[\s\S]*Runner setup<\/h1>/,
+    );
+  });
+
   it("exposes v2 runner policy controls", () => {
     assert.match(html, /id="defaultMaxRounds"/);
     assert.match(html, /id="maxActiveJobs"/);

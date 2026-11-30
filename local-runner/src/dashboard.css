@@ -2,6 +2,7 @@
 
 @source "./ui-html.ts";
 @source "./setup-ui-html.ts";
+@source "./runner-icons.ts";
 @source "./stream-json-log.ts";
 @source "./dashboard-format.ts";
 

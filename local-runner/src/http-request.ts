@@ -93,6 +93,23 @@ export class HttpResponseGuard {
     this.text(status, body, "text/html; charset=utf-8");
   }
 
+  /** Static bytes (favicons and other inlined assets). */
+  bytes(
+    status: number,
+    body: Buffer,
+    contentType: string,
+    extraHeaders: Record<string, string> = {},
+  ): void {
+    if (this.started) return;
+    this.started = true;
+    this.res.writeHead(status, {
+      "Content-Type": contentType,
+      "Content-Length": body.length,
+      ...extraHeaders,
+    });
+    this.res.end(body);
+  }
+
   /** Start SSE or other streaming response (marks headers sent). */
   begin(headers: Record<string, string | number | string[]>): void {
     if (this.started) return;

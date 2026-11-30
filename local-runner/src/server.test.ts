@@ -177,6 +177,64 @@ async function startTestServer(): Promise<{
   };
 }
 
+describe("startHttpServer runner icons", () => {
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+
+  function httpRequestRaw(
+    port: number,
+    urlPath: string,
+    opts: { token?: string } = {},
+  ): Promise<{ status: number; body: Buffer; contentType: string }> {
+    return new Promise((resolve, reject) => {
+      const headers: Record<string, string> = {};
+      if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+      const req = http.request(
+        { hostname: "127.0.0.1", port, path: urlPath, method: "GET", headers },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              body: Buffer.concat(chunks),
+              contentType: String(res.headers["content-type"] ?? ""),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  it("serves favicons and apple-touch-icon without auth", async () => {
+    const s = await startTestServer();
+    try {
+      const routes: Array<[string, string, boolean]> = [
+        ["/favicon-32.png", "image/png", true],
+        ["/favicon-64.png", "image/png", true],
+        ["/favicon-180.png", "image/png", true],
+        ["/apple-touch-icon.png", "image/png", true],
+        ["/favicon.ico", "image/png", true],
+        ["/favicon.svg", "image/svg+xml", false],
+      ];
+      for (const [path, type, isPng] of routes) {
+        const res = await httpRequestRaw(s.port, path);
+        assert.equal(res.status, 200, path);
+        assert.equal(res.contentType, type, path);
+        if (isPng) assert.ok(res.body.subarray(0, 4).equals(PNG_MAGIC), path);
+        else assert.ok(res.body.includes(Buffer.from("<svg", "utf8")), path);
+      }
+      const page = await httpRequest(s.port, "GET", "/");
+      assert.equal(page.status, 200);
+      assert.match(page.body, /rel="apple-touch-icon"/);
+      assert.match(page.body, /src="\/favicon-64\.png"/);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
 async function seedJob(
   dataDir: string,
   id: string,
