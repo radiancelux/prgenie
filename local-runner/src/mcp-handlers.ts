@@ -1,4 +1,6 @@
 import type { RunnerEngine } from "./engine.js";
+import { enrichJobPublicView } from "./job-api-view.js";
+import { handleTestNotify } from "./notify-http.js";
 import { loadSettings, saveSettings, toPublicSettings } from "./settings.js";
 import {
   normalizeContinueJobArgs,
@@ -11,7 +13,8 @@ type Json = Record<string, unknown>;
 export const RUNNER_MCP_TOOLS = [
   {
     name: "start_job",
-    description: "Start a local CLI runner job (implement → PR → review → fix loop).",
+    description:
+      "Start a local CLI runner job (implement → PR → review → fix loop). Pass notify to get a webhook POST when the job needs attention or finishes (round-cap checkpoint, failed, stuck/watchdog, interrupted, stopped, approved) instead of polling; the round cap is a checkpoint that waits for continue_job (or auto-continues under checkpointPolicy auto).",
     inputSchema: {
       type: "object",
       properties: {
@@ -114,6 +117,48 @@ export const RUNNER_MCP_TOOLS = [
           type: "boolean",
           description:
             "When false, skip PR review and finish approved if build succeeds with no GitHub PR (issues-only). Default true.",
+        },
+        notify: {
+          description:
+            'Webhook for this job (overrides the runner default; false disables it). {url, secret?, headers?, events?}. Each event is one JSON POST with Idempotency-Key / X-PRGenie-Delivery = "jobId:event:stageSeq" (dedupe on it), X-PRGenie-Signature "t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>" when secret (16+ chars) is set, retried with backoff for up to 24h, durable across runner restarts. events: changes_remaining (round-cap checkpoint, with per-round findings, files, loop check and a ready continue_job call), failed, stuck, interrupted, stopped, approved (default all). headers: e.g. a receiver sender key; never echoed back. A URL string is accepted as shorthand for {url}.',
+          type: "object",
+          properties: {
+            url: { type: "string" },
+            secret: { type: "string" },
+            headers: { type: "object", additionalProperties: { type: "string" } },
+            events: {
+              type: "array",
+              items: {
+                type: "string",
+                enum: [
+                  "changes_remaining",
+                  "failed",
+                  "stuck",
+                  "interrupted",
+                  "stopped",
+                  "approved",
+                ],
+              },
+            },
+          },
+          required: ["url"],
+        },
+        callbackUrl: {
+          type: "string",
+          description: "Shorthand for notify: {url} (do not pass both).",
+        },
+        checkpointPolicy: {
+          description:
+            'Round-cap checkpoint for this job: "wait" (default: notify and wait for continue_job, with reminders) or "auto" (notify, then continue with autoExtraRounds more rounds after autoContinueAfterMs unless loop detection flags repeated findings; never past maxTotalRounds). Object: {mode, autoContinueAfterMs, autoExtraRounds, maxTotalRounds, reminderIntervalMs, maxReminders}; the string "wait" or "auto" is shorthand for {mode}.',
+          type: "object",
+          properties: {
+            mode: { type: "string", enum: ["wait", "auto"] },
+            autoContinueAfterMs: { type: "number" },
+            autoExtraRounds: { type: "number" },
+            maxTotalRounds: { type: "number" },
+            reminderIntervalMs: { type: "number" },
+            maxReminders: { type: "number" },
+          },
         },
       },
       required: ["branch"],
@@ -226,6 +271,19 @@ export const RUNNER_MCP_TOOLS = [
     },
   },
   {
+    name: "test_notify",
+    description:
+      "Send one test webhook POST (event changes_remaining, test: true) right now and return the HTTP result. Uses url/secret/headers when given, else the runner default webhook from settings. Not queued or retried.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        secret: { type: "string" },
+        headers: { type: "object", additionalProperties: { type: "string" } },
+      },
+    },
+  },
+  {
     name: "restart_runner",
     description:
       "Graceful runner restart: HTTP server exits so you can rebuild/relaunch; in-flight jobs keep running in detached workers and are re-adopted on the next serve.",
@@ -263,13 +321,13 @@ const RUNNER_TOOL_HANDLERS: Record<string, ToolHandler> = {
     const prompt = String(args.prompt ?? "");
     const job = await engine.steer(id, prompt);
     if (!job) throw new Error(`job not found: ${id}`);
-    return job;
+    return enrichJobPublicView(job);
   },
   stop_job: async (engine, args) => {
     const id = String(args.id ?? "");
     const job = await engine.stop(id);
     if (!job) throw new Error(`job not found: ${id}`);
-    return job;
+    return enrichJobPublicView(job);
   },
   archive_job: async (engine, args) => {
     const id = String(args.id ?? "");
@@ -286,6 +344,11 @@ const RUNNER_TOOL_HANDLERS: Record<string, ToolHandler> = {
   continue_job: (engine, args) => engine.continueJob({ ...normalizeContinueJobArgs(args) }),
   extend_job_watchdog: (engine, args) => engine.extendWatchdog(args),
   restart_runner: async (engine) => engine.prepareRestart(),
+  test_notify: async (engine, args) => {
+    const reply = await handleTestNotify(engine.config, args);
+    if (reply.status >= 400) throw new Error(String((reply.body as { error?: string }).error));
+    return reply.body;
+  },
   settings: async (engine, args) => {
     const dataDir = engine.config.dataDir;
     const hasPatch =

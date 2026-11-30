@@ -83,7 +83,7 @@ On startup the runner prints reachable URLs (loopback plus a best-effort LAN IP 
 
 ### MCP tools
 
-- `start_job` — `repoPath` or `remote`, `branch`, `promptFile` (code jobs), optional **`jobType`** / **`profile`** (`docs` | code), optional **`docsTemplate`** (`marketing` | `policy` | `research`), optional **`expectPr`** (`false` → finish approved when build succeeds with no PR), optional `reviewPromptFile`, `fixPromptFile`, `maxRounds`, `model` (every stage), optional **`stageModels`** (`{ build, review, rereview, fix, challenger }`), optional **`interrogateReview`** (second adversarial challenger pass after the primary reviewer — **off by default**; adds another full review model call per round), optional **`arenaImplement`** / **`arenaCandidates`** / **`arenaCandidateModels`** (parallel build arena — **off by default**; multiplies build cost), optional **`driver`** (id), `dryRun`, optional `ticketUrl` / `linearIssue` (when omitted, the runner parses `issue-<n>` from the branch name), optional `ticketUrls` (every ticket the job covers; http(s), at most 10)
+- `start_job` — `repoPath` or `remote`, `branch`, `promptFile` (code jobs), optional **`jobType`** / **`profile`** (`docs` | code), optional **`docsTemplate`** (`marketing` | `policy` | `research`), optional **`expectPr`** (`false` → finish approved when build succeeds with no PR), optional `reviewPromptFile`, `fixPromptFile`, `maxRounds`, `model` (every stage), optional **`stageModels`** (`{ build, review, rereview, fix, challenger }`), optional **`interrogateReview`** (second adversarial challenger pass after the primary reviewer — **off by default**; adds another full review model call per round), optional **`arenaImplement`** / **`arenaCandidates`** / **`arenaCandidateModels`** (parallel build arena — **off by default**; multiplies build cost), optional **`driver`** (id), `dryRun`, optional `ticketUrl` / `linearIssue` (when omitted, the runner parses `issue-<n>` from the branch name), optional `ticketUrls` (every ticket the job covers; http(s), at most 10), optional **`notify`** / `callbackUrl` (webhook pushed on `changes_remaining`, `approved`, `failed`, `stuck`, `interrupted`, `stopped`), optional **`checkpointPolicy`** (what happens at the round cap; see [Job notifications](#job-notifications-webhook-and-round-cap-checkpoints))
 - `list_jobs` — optional `includeArchived` (archived jobs carry `archivedAt`)
 - `get_job` — status + log tail (also resolves archived jobs, read-only)
 - `steer_job` — queue follow-up text for the next agent step on a **running** job, or as pending guidance applied on the next `continue_job` when the job is `failed`, `stuck`, `interrupted`, `stopped`, or `changes_remaining`. Refuses `approved`, archived, and merged jobs; for those, pass `prompt` to `continue_job` / `POST …/continue`.
@@ -93,6 +93,7 @@ On startup the runner prints reachable URLs (loopback plus a best-effort LAN IP 
 - `continue_job` — `id`, optional `prompt` / `promptFile`, `extraRounds`, optional `model` (fix stage). Runs additional fix→review round(s) on a **terminal** job (`approved`, `changes_remaining`, `stuck`, `stopped`, `failed`, `interrupted`) when a PR exists. `extraRounds` is **cumulative**: omitting it defaults to 1 and raises `maxRounds`. Pass `extraRounds: 0` to retry without raising the cap, as long as `reviewRound < maxRounds` (unused budget remains). The response includes `priorMaxRounds` and `maxRounds` so you can see the before/after cap. When there is **no PR yet**, any allowed terminal job re-runs its **build** stage on the same branch and worktree (`extraRounds` defaults to 0, and `model` overrides the build model). Refuses archived jobs (restore first), jobs a live worker still owns, and branches held by another active job.
 - `extend_job_watchdog` — `id`, plus `stageCapMs` (raise the running job's cap, up to 8h) and/or `grantRecovery: true` (one more recovery attempt, maximum 3). Refuses jobs that are not `building` / `reviewing` / `fixing`, and archived jobs. Same payload as `POST /api/jobs/:id/watchdog`.
 - `restart_runner` — adoption preview for graceful HTTP restart (pair with `prgenie restart` or `POST /api/runner/restart`).
+- `test_notify` — send one signed sample event to the runner's saved webhook, or to `url` / `secret` / `headers` you pass. Same as `POST /api/notify/test`.
 - `settings` — read (no args) or patch runner defaults (same shape as `PATCH /api/settings`).
 
 ### Job stages
@@ -207,13 +208,186 @@ node local-runner/scripts/smoke-dry-run.mjs
 
 Real local development: use a ticket prompt file, local `repoPath`, valid `gh auth`, and Resend env vars; watch the UI stage and PR link.
 
+## Job notifications (webhook) and round-cap checkpoints
+
+When a job reaches an attention or terminal state the runner **pushes** an event to whoever queued it, so nobody has to poll `get_job`. Events:
+
+| Event               | When                                                                                                                    |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `changes_remaining` | Round cap reached with the reviewer still asking for changes. This is a **checkpoint**, not a stop (see below).         |
+| `approved`          | Reviewer approved.                                                                                                      |
+| `failed`            | Job failed (agent error, GitHub access, worktree, ...).                                                                 |
+| `stuck`             | Watchdog stall / exhausted recovery, no-PR guard, or the worker supervisor killed a silent worker (`"watchdog": true`). |
+| `interrupted`       | The job process died (crash, reboot, runner down). Detected by the supervisor, or on the next runner start.             |
+| `stopped`           | `stop_job` / Stop button.                                                                                               |
+
+### Configure
+
+Per job (MCP `start_job` or `POST /api/jobs`), persisted with the job and kept across `continue_job`:
+
+```json
+{
+  "notify": {
+    "url": "https://example.com/hooks/prgenie",
+    "secret": "at-least-16-chars-secret",
+    "headers": { "X-Sender-Key": "..." },
+    "events": ["changes_remaining", "failed", "stuck", "interrupted"]
+  }
+}
+```
+
+`notify` also accepts a bare URL string (or the alias `callbackUrl`), and `notify: false` turns the runner default off for that job. Without `events` every event is sent. URLs must be `http(s)` without embedded credentials; `secret` is 16–512 chars; `headers` are at most 10 and cannot set `Content-Type`, `Content-Length`, `Host`, `User-Agent`, `Idempotency-Key`, `Connection`, `Transfer-Encoding`, or any `X-PRGenie-*` header.
+
+Runner-wide default: **Setup → Webhook notify** (or `PATCH /api/settings` / MCP `settings` with `{ "webhook": { "url", "secret", "headers", "events" } }`). The secret and header values are stored in `settings.json` but are never returned by the API, the dashboard, or `get_job` (shown as `••••••••`). A per-job `notify` replaces the default for that job.
+
+**Send test notification** (Setup button, `POST /api/notify/test`, MCP `test_notify`) posts one signed sample event (`"test": true`) to the saved target, or to a `url` / `secret` / `headers` you pass, and returns `{ ok, status, error?, signed }`. A saved secret is only ever used with the saved URL.
+
+### Delivery guarantees
+
+- **Durable outbox.** Each transition becomes one record under `$PRGENIE_RUNNER_DATA_DIR/notify-outbox/` (fsync + rename) **before** anything is sent. The job process attempts the first send immediately; `serve` / MCP processes retry, so a crash mid-send resumes on the next start.
+- **Exactly one event per transition.** Every stage change bumps `stageSeq` on the job. The idempotency key is `jobId:event:stageSeq`, sent as the `Idempotency-Key` header and `idempotencyKey` field. A short lease under the outbox lock keeps two processes from sending the same record; receivers should still drop repeats by key (possible only after a crash mid-send).
+- **Retries.** Network errors, `408`, `429` and `5xx` retry with exponential backoff and jitter (5s doubling, capped at 1h per gap) for **24h**; a longer `Retry-After` wins (capped at 6h). Other `4xx` fail at once. Each attempt times out after 10s and never follows redirects.
+- **Never blocks a job.** Delivery runs beside the job; a dead endpoint cannot fail, slow, or stop it.
+- **Missed transitions.** On startup, and every 30s, the runner back-fills transitions from the last 7 days that have no outbox record (for example a worker that died while the runner was down is marked `interrupted` and notified).
+- **Email fallback.** When the webhook still fails after the window (or on a non-retryable `4xx`), the event is emailed through Resend if it is configured, and the job shows a red **Notify FAILED** badge with the last error.
+- **Status.** `get_job` / `list_jobs` / `GET /api/jobs/:id` include `notifications` (per event and channel: `pending` / `delivered` / `failed`, attempts, `lastError`, `nextAttemptAt`) and a rolled-up `notifyStatus`. The job log records each send as `[notify] ...`. Payloads and logs never include tokens.
+- Dry-run jobs record the transition but never send.
+
+### Request
+
+`POST <url>` with `Content-Type: application/json` and these headers:
+
+| Header                | Value                                                              |
+| --------------------- | ------------------------------------------------------------------ |
+| `Idempotency-Key`     | `jobId:event:stageSeq` (same for every retry)                      |
+| `X-PRGenie-Event`     | event name                                                         |
+| `X-PRGenie-Delivery`  | same as `Idempotency-Key`                                          |
+| `X-PRGenie-Attempt`   | 1, 2, ...                                                          |
+| `X-PRGenie-Timestamp` | unix seconds (signed requests)                                     |
+| `X-PRGenie-Signature` | `t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` (signed) |
+
+To verify: recompute the HMAC over `"<t>.<raw body>"`, compare in constant time, and reject a `t` more than 5 minutes from now (replay). `verifyWebhookSignature(secret, header, body)` in `src/notify-delivery.ts` is a reference implementation.
+
+Example body (the genuine-flutter round-cap case):
+
+```json
+{
+  "version": 1,
+  "test": false,
+  "event": "changes_remaining",
+  "idempotencyKey": "fbb21bc2:changes_remaining:5",
+  "jobId": "fbb21bc2",
+  "title": "Fix the flutter",
+  "repo": "southline-tech/genuine-flutter",
+  "branch": "feat/x",
+  "prUrl": "https://github.com/southline-tech/genuine-flutter/pull/34",
+  "prNumber": 34,
+  "stage": "changes_remaining",
+  "stageSeq": 5,
+  "verdict": "CHANGES",
+  "rounds": { "used": 3, "max": 3 },
+  "reason": "Round cap reached (3/3) with VERDICT: CHANGES; continue_job to add rounds or review the PR",
+  "attention": true,
+  "watchdog": false,
+  "dashboardUrl": "http://127.0.0.1:9473/?job=fbb21bc2",
+  "occurredAt": "2026-11-30T20:37:05.466Z",
+  "text": "PR Genie: Round cap reached with changes remaining — southline-tech/genuine-flutter feat/x (round 3/3). ...",
+  "runner": { "name": "prgenie-local-runner", "version": "0.1.10" },
+  "checkpoint": {
+    "policy": "wait",
+    "rounds": [
+      {
+        "round": 1,
+        "verdict": "CHANGES",
+        "at": "2026-11-30T20:10:00.000Z",
+        "findings": ["Null check missing in parseConfig"],
+        "filesChanged": ["lib/config.dart"],
+        "headSha": "a1b2c3d"
+      },
+      {
+        "round": 3,
+        "verdict": "CHANGES",
+        "at": "2026-11-30T20:37:00.000Z",
+        "findings": ["Golden image not updated for the new header"],
+        "filesChanged": ["test/goldens/home.png", "lib/home.dart"],
+        "headSha": "c3d4e5f"
+      }
+    ],
+    "loop": { "suspected": false, "repeatRatio": 0, "repeatedFindings": [], "reasons": [] },
+    "ceiling": 10,
+    "remainingRounds": 7,
+    "suggestedExtraRounds": 2,
+    "continue": {
+      "tool": "continue_job",
+      "args": { "id": "fbb21bc2", "extraRounds": 2 },
+      "http": {
+        "method": "POST",
+        "path": "/api/jobs/fbb21bc2/continue",
+        "body": { "extraRounds": 2 }
+      }
+    },
+    "autoContinueAt": null,
+    "waitReason": "Checkpoint policy is wait: continue_job when the rounds look productive",
+    "reminderIntervalMs": 3600000,
+    "maxReminders": 2
+  }
+}
+```
+
+`reason`, `watchdog`, `checkpoint` and `reminder` (reminder number, on reminder events) are present when they apply. `text` is a one-line human summary.
+
+### Round-cap checkpoint
+
+`maxRounds` exists so a PM bot or owner can check that the fix→review loop is making progress, not to end the work. At the cap the job stops at `changes_remaining` and the event carries:
+
+- `checkpoint.rounds`: per round, the reviewer's findings (from its bullet list) and the files changed since the previous round;
+- `checkpoint.loop`: repeat detection across rounds. It is `suspected` when at least half of the last round's findings repeat earlier ones, or a round produced no new commit;
+- `checkpoint.continue`: the ready-made call. One `continue_job { id, extraRounds }` resumes fix→review on the same PR.
+
+`checkpointPolicy` (per job on `start_job`, runner-wide in **Setup → Round-cap checkpoint** or `settings.checkpointPolicy`):
+
+| Field                 | Default  | Meaning                                                           |
+| --------------------- | -------- | ----------------------------------------------------------------- |
+| `mode`                | `"wait"` | `wait` for a `continue_job`, or `auto` continue                   |
+| `autoContinueAfterMs` | 30 min   | `auto`: continue this long after the checkpoint if nobody acted   |
+| `autoExtraRounds`     | 2        | rounds added per auto-continue (also the suggested `extraRounds`) |
+| `maxTotalRounds`      | 10       | hard ceiling on total rounds; never auto-continued past it        |
+| `reminderIntervalMs`  | 60 min   | while waiting, re-notify after this long                          |
+| `maxReminders`        | 2        | reminders per checkpoint (0 turns them off)                       |
+
+`auto` never continues when loop detection flags repeats or the ceiling is reached; the event says why (`waitReason`) and the checkpoint waits with reminders like `wait`. Reminders are `changes_remaining` events with `reminder: n` and key `<key>:reminder-<n>`. A shorthand `"checkpointPolicy": "auto"` is accepted.
+
+### Grok Bot routine webhook trigger
+
+To wake a Grok Bot routine (for example the PM bot reviewing a checkpoint):
+
+1. Create a routine with a **webhook trigger** and copy its webhook URL (and sender key, if the panel shows one).
+2. Pass the URL as `notify.url` on `start_job` (or save it under Setup → Webhook notify). If the routine needs a sender key header, put it in `notify.headers`.
+3. Optional: set a `secret` and have the routine check `X-PRGenie-Signature`.
+4. The routine receives the JSON body above: `event`, `jobId`, `prUrl`, `text`, and for checkpoints `checkpoint.loop` and `checkpoint.continue`, which it can pass straight to `continue_job`.
+
+```json
+{
+  "repoPath": "/home/brett/dev/genuine-flutter",
+  "branch": "fix/x",
+  "promptFile": "prompt.md",
+  "maxRounds": 3,
+  "notify": {
+    "url": "<Grok Bot routine webhook URL>",
+    "headers": { "<sender key header>": "<sender key>" },
+    "events": ["changes_remaining", "failed", "stuck", "interrupted"]
+  },
+  "checkpointPolicy": { "mode": "wait", "reminderIntervalMs": 3600000, "maxReminders": 2 }
+}
+```
+
 ## Resend
 
-Emails send when notify is **enabled** in the dashboard (or persisted settings), a recipient is set (dashboard or `PRGENIE_RUNNER_NOTIFY_EMAIL`), Resend is configured, and (1) a PR is detected after implementor and (2) the loop ends (`approved` or `changes_remaining`). Integration tests mock HTTP; unit tests live in `src/resend.test.ts`.
+Emails send when notify is **enabled** in the dashboard (or persisted settings), a recipient is set (dashboard or `PRGENIE_RUNNER_NOTIFY_EMAIL`), and Resend is configured. Progress mails (PR opened, PR pushed after a fix round) go out directly. Terminal events (`approved`, `changes_remaining`, `failed`, `stuck`, `interrupted`, `stopped`, each gated by its `notifyEvents` toggle) go through the same durable outbox as webhooks, with one Resend `Idempotency-Key` per transition, so a transition is mailed once. Email is also the fallback when a webhook fails for good (see [Job notifications](#job-notifications-webhook-and-round-cap-checkpoints)). Integration tests mock HTTP; unit tests live in `src/resend.test.ts`.
 
 ## Persistence
 
-Jobs are JSON under `$PRGENIE_RUNNER_DATA_DIR/jobs/` (archived ones under `archived/jobs/`, see [Removing jobs](#removing-jobs-archive)). Runner settings (notify, defaults, drivers, reserved `jobTypes` / `presets` bags) live in `$PRGENIE_RUNNER_DATA_DIR/settings.json`.
+Jobs are JSON under `$PRGENIE_RUNNER_DATA_DIR/jobs/` (archived ones under `archived/jobs/`, see [Removing jobs](#removing-jobs-archive)). Runner settings (notify, defaults, drivers, reserved `jobTypes` / `presets` bags) live in `$PRGENIE_RUNNER_DATA_DIR/settings.json`. Pending and recent job notifications live in `$PRGENIE_RUNNER_DATA_DIR/notify-outbox/` (one JSON file per transition; settled records are pruned after 30 days).
 
 ## Restart and upgrade while jobs run
 

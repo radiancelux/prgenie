@@ -21,6 +21,18 @@ import {
   parseWatchdogPolicy,
 } from "./runner-policy.js";
 import { normalizeStageModels } from "./job-models.js";
+import type { CheckpointPolicy } from "./types.js";
+import {
+  DEFAULT_CHECKPOINT_POLICY,
+  parseCheckpointPolicy,
+  DEFAULT_WEBHOOK_SETTINGS,
+  mergeWebhookSettings,
+  parseWebhookSettings,
+  toPublicWebhookSettings,
+  type WebhookSettings,
+  type WebhookSettingsPatch,
+  type WebhookSettingsPublic,
+} from "./notify-config.js";
 import {
   validateArenaCandidates,
   validateDefaultMaxRounds,
@@ -56,6 +68,10 @@ export type NotifyEventSettings = {
   onFailed: boolean;
   onStuck: boolean;
   onWatchdogExhausted: boolean;
+  /** Email when a job is interrupted (worker died, reboot); default on (#277). */
+  onInterrupted: boolean;
+  /** Email when a job is stopped on request; default off (#277). */
+  onStopped: boolean;
 };
 
 export type RunnerSettings = {
@@ -105,6 +121,10 @@ export type RunnerSettings = {
    * Unmapped repos auto-detect the first stored gh account with access.
    */
   githubAccounts: Record<string, string>;
+  /** Default webhook for job notify events (#277); a job's own `notify` wins. */
+  webhook: WebhookSettings;
+  /** What happens at the round cap (#277): wait for a PM, or auto-continue within a ceiling. */
+  checkpointPolicy: CheckpointPolicy;
 };
 
 export type DriverEntryPublic = Omit<DriverEntry, "apiKey"> & {
@@ -112,7 +132,9 @@ export type DriverEntryPublic = Omit<DriverEntry, "apiKey"> & {
   hasApiKey: boolean;
 };
 
-export type RunnerSettingsPublic = Omit<RunnerSettings, "drivers"> & {
+export type RunnerSettingsPublic = Omit<RunnerSettings, "drivers" | "webhook"> & {
+  /** Secret and header values never leave the runner. */
+  webhook: WebhookSettingsPublic;
   dataDirNote: string;
   envDefaultModel: string;
   envDefaultFixModel: string;
@@ -160,6 +182,8 @@ const DEFAULT_NOTIFY_EVENTS: NotifyEventSettings = {
   onFailed: true,
   onStuck: true,
   onWatchdogExhausted: true,
+  onInterrupted: true,
+  onStopped: false,
 };
 
 const DEFAULT_STAGE_MODELS: StageModelDefaults = {
@@ -192,6 +216,12 @@ const DEFAULT: RunnerSettings = {
   arenaImplement: false,
   arenaCandidates: BUILTIN_ARENA_CANDIDATES,
   githubAccounts: {},
+  webhook: {
+    ...DEFAULT_WEBHOOK_SETTINGS,
+    headers: {},
+    events: [...DEFAULT_WEBHOOK_SETTINGS.events],
+  },
+  checkpointPolicy: { ...DEFAULT_CHECKPOINT_POLICY },
 };
 
 function parseNotifyEvents(raw: Partial<NotifyEventSettings> | undefined): NotifyEventSettings {
@@ -202,6 +232,12 @@ function parseNotifyEvents(raw: Partial<NotifyEventSettings> | undefined): Notif
       raw?.onWatchdogExhausted !== undefined
         ? Boolean(raw.onWatchdogExhausted)
         : DEFAULT_NOTIFY_EVENTS.onWatchdogExhausted,
+    onInterrupted:
+      raw?.onInterrupted !== undefined
+        ? Boolean(raw.onInterrupted)
+        : DEFAULT_NOTIFY_EVENTS.onInterrupted,
+    onStopped:
+      raw?.onStopped !== undefined ? Boolean(raw.onStopped) : DEFAULT_NOTIFY_EVENTS.onStopped,
   };
 }
 
@@ -328,6 +364,8 @@ function parseSettings(raw: Partial<RunnerSettings>): RunnerSettings {
       ARENA_CANDIDATES_MAX,
     ),
     githubAccounts: parseGithubAccounts(raw.githubAccounts),
+    webhook: parseWebhookSettings(raw.webhook),
+    checkpointPolicy: parseCheckpointPolicy(raw.checkpointPolicy),
   };
 }
 
@@ -405,6 +443,10 @@ export type SettingsPatch = {
   arenaCandidates?: number;
   /** Replaces the whole map (#274). */
   githubAccounts?: Record<string, string>;
+  /** Default webhook (#277); see {@link WebhookSettingsPatch}. */
+  webhook?: WebhookSettingsPatch;
+  /** Merged over the current policy (#277). */
+  checkpointPolicy?: Partial<CheckpointPolicy>;
 };
 
 export class SettingsConflictError extends Error {
@@ -511,6 +553,8 @@ export async function saveSettings(dataDir: string, patch: SettingsPatch): Promi
       patch.githubAccounts !== undefined
         ? parseGithubAccounts(patch.githubAccounts)
         : current.githubAccounts,
+    webhook: mergeWebhookSettings(current.webhook, patch.webhook),
+    checkpointPolicy: { ...current.checkpointPolicy, ...(patch.checkpointPolicy ?? {}) },
   });
   await atomicWriteJson(runnerSettingsFile(dataDir), next);
   return next;
@@ -558,6 +602,7 @@ export function toPublicSettings(
     docsSettings: parseDocsSettings(settings),
     envDefaultCodeRepoPath: config.defaultCodeRepoPath,
     envDryRunDefault: config.dryRun,
+    webhook: toPublicWebhookSettings(settings.webhook),
   };
 }
 

@@ -26,6 +26,11 @@ import type {
 } from "./settings.js";
 import { listBuiltInDriverIds } from "./drivers/built-in.js";
 import { ValidationError } from "./validation-error.js";
+import {
+  validateCheckpointPolicy,
+  validateJobNotify,
+  validateWebhookPatch,
+} from "./notify-config.js";
 
 export { ValidationError };
 
@@ -48,6 +53,8 @@ const NOTIFY_EVENT_KEYS: readonly (keyof NotifyEventSettings)[] = [
   "onFailed",
   "onStuck",
   "onWatchdogExhausted",
+  "onInterrupted",
+  "onStopped",
 ];
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -249,6 +256,11 @@ export function normalizeStartJobArgs(
   const jobType = optionalEnum(raw, "jobType", JOB_PROFILES);
   const profile = optionalEnum(raw, "profile", JOB_PROFILES);
   const docsTemplate = optionalEnum(raw, "docsTemplate", DOCS_TEMPLATES);
+  const notify = validateJobNotify(raw.notify, raw.callbackUrl);
+  const checkpointPolicy =
+    raw.checkpointPolicy === undefined || raw.checkpointPolicy === null
+      ? undefined
+      : validateCheckpointPolicy(raw.checkpointPolicy);
 
   const driverForValidation = driver ?? "cursor-agent";
   let stageModels: StartJobArgs["stageModels"];
@@ -305,6 +317,10 @@ export function normalizeStartJobArgs(
   if (docsTemplate) args.docsTemplate = docsTemplate;
   if (ticketUrls) args.ticketUrls = ticketUrls;
   if (watchdog) args.watchdog = watchdog;
+  if (notify !== undefined) args.notify = notify;
+  if (checkpointPolicy && Object.keys(checkpointPolicy).length) {
+    args.checkpointPolicy = checkpointPolicy;
+  }
   if (expectPr === false) args.expectPr = false;
   else if (expectPr === true) args.expectPr = true;
   if (interrogateReview === true) args.interrogateReview = true;
@@ -553,6 +569,12 @@ export function parseSettingsPatch(payload: Record<string, unknown>): SettingsPa
   }
   if (payload.githubAccounts !== undefined) {
     patch.githubAccounts = validateGithubAccounts(payload.githubAccounts);
+  }
+  if (payload.checkpointPolicy !== undefined && payload.checkpointPolicy !== null) {
+    patch.checkpointPolicy = validateCheckpointPolicy(payload.checkpointPolicy);
+  }
+  if (payload.webhook !== undefined && payload.webhook !== null) {
+    patch.webhook = validateWebhookPatch(payload.webhook);
   }
   return patch;
 }

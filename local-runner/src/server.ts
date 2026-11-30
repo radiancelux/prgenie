@@ -12,6 +12,7 @@ import {
 } from "./notify-settings.js";
 import { loadSettings, saveSettings, SettingsConflictError, toPublicSettings } from "./settings.js";
 import { ContinueJobError } from "./job-continue.js";
+import { handleTestNotify } from "./notify-http.js";
 import { SteerJobError } from "./job-steer.js";
 import { ExtendWatchdogError } from "./watchdog-extend.js";
 import {
@@ -437,6 +438,14 @@ export function startHttpServer(
         }
         const saved = await saveNotifySettings(config.dataDir, patch);
         guard.json(200, toPublicNotifySettings(config, saved) as Record<string, unknown>);
+        return;
+      }
+
+      if (path === "/api/notify/test" && req.method === "POST") {
+        const payload = await readOptionalJsonObject(req, guard);
+        if (!payload || guard.started) return;
+        const reply = await handleTestNotify(config, payload);
+        guard.json(reply.status, reply.body as Record<string, unknown>);
         return;
       }
 

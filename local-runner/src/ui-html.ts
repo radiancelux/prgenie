@@ -321,6 +321,34 @@ export function runnerUiHtml(
       return '<span class="job-dry-run-badge ml-1 rounded-full border border-violet-700/60 bg-violet-950/50 px-2 py-0.5 text-xs text-violet-200">Dry run</span>';
     }
 
+    /** Notify delivery badge (#277): failed is loud, pending shows retries, delivered stays quiet. */
+    function fmtNotify(j) {
+      if (!j || !j.notifyStatus || j.notifyStatus === "delivered") return "";
+      const views = Array.isArray(j.notifications) ? j.notifications : [];
+      const latestSeq = views.reduce((m, v) => Math.max(m, v.stageSeq), -1);
+      const latest = views.filter((v) => v.stageSeq === latestSeq);
+      if (j.notifyStatus === "failed") {
+        const f = latest.find((v) => v.status === "failed");
+        const tip = f ? f.channel + " " + f.event + ": " + (f.lastError || "failed") + " (" + f.attempts + " attempts)" : "failed";
+        return ' <span class="job-notify-badge ml-1 rounded-full border border-red-600 bg-red-950/70 px-2 py-0.5 text-xs font-semibold text-red-200" title="' + escapeAttr(tip) + '">Notify FAILED</span>';
+      }
+      const p = latest.find((v) => v.status === "pending");
+      const tip = p ? p.channel + " " + p.event + (p.lastError ? " — last error: " + p.lastError : "") + (p.nextAttemptAt ? " — next try " + p.nextAttemptAt : "") : "pending";
+      return ' <span class="job-notify-badge ml-1 rounded-full border border-amber-700/70 bg-amber-950/50 px-2 py-0.5 text-xs text-amber-200" title="' + escapeAttr(tip) + '">' + (p && p.attempts ? "Notify retrying" : "Notify pending") + "</span>";
+    }
+
+    /** Detail line listing each delivery for the job (#277). */
+    function fmtNotifyDetail(j) {
+      const views = j && Array.isArray(j.notifications) ? j.notifications : [];
+      if (!views.length) return "";
+      const rows = views.slice(-6).map((v) => {
+        const color = v.status === "failed" ? "text-red-300 font-semibold" : v.status === "pending" ? "text-amber-200" : "text-emerald-300";
+        const extra = v.status === "failed" || (v.status === "pending" && v.lastError) ? " — " + (v.lastError || "") : "";
+        return '<li class="' + color + '">' + escapeAttr(v.event + " · " + v.channel + (v.target ? " " + v.target : "") + " · " + v.status + " (" + v.attempts + " attempt" + (v.attempts === 1 ? "" : "s") + ")" + extra) + "</li>";
+      });
+      return '<div class="job-notify-detail mt-2 text-xs text-zinc-400"><span class="text-zinc-300">Notifications</span><ul class="mt-1 space-y-0.5">' + rows.join("") + "</ul></div>";
+    }
+
     function fmtPrCell(j) {
       if (j.dryRun) {
         return '<span class="text-zinc-500" title="Dry run — no GitHub PR">Simulated</span>';
@@ -576,7 +604,7 @@ export function runnerUiHtml(
         : "";
       setHtml(
         document.getElementById("detailStatus"),
-        j ? stage + fmtDryRunBadge(j) + fmtAgentWait(j) + fmtStatus(j, j.ciStatus) + fmtPreflightWarnings(j) : "",
+        j ? stage + fmtDryRunBadge(j) + fmtNotify(j) + fmtAgentWait(j) + fmtStatus(j, j.ciStatus) + fmtPreflightWarnings(j) + fmtNotifyDetail(j) : "",
       );
     }
 
@@ -737,7 +765,7 @@ export function runnerUiHtml(
       const values = [
         fmtAgent(j) + fmtDryRunBadge(j) + archivedBadge,
         fmtRepo(j),
-        stageLabel,
+        stageLabel + fmtNotify(j),
         j.reviewRound + "/" + j.maxRounds,
         fmtTicket(j),
         pr,
@@ -756,7 +784,7 @@ export function runnerUiHtml(
       els.cells[7].dataset.label = dashFmt.isDocsJobRecord(j) ? "Doc checks" : "Status";
       setHtml(
         els.cardLabel,
-        fmtCardTitle(j) + fmtDryRunBadge(j) + '<span class="meta mt-1 block text-sm text-zinc-400 wrap-anywhere">' + values[1] + " · " + stageLabel + archivedBadge + "</span>",
+        fmtCardTitle(j) + fmtDryRunBadge(j) + '<span class="meta mt-1 block text-sm text-zinc-400 wrap-anywhere">' + values[1] + " · " + stageLabel + archivedBadge + "</span>" + fmtNotify(j),
       );
       setHtml(els.cardTickets, fmtCardTickets(j));
       setHtml(els.cardMeta, pr + " · " + values[6] + " · " + values[7]);
@@ -1294,7 +1322,11 @@ export function runnerUiHtml(
 
     window.refresh = refresh;
     updateSteerUi();
-    refresh();
+    // Deep link from notify payloads: /?job=<id> opens that job (#277).
+    const deepJobId = new URLSearchParams(location.search).get("job");
+    refresh().then(() => {
+      if (deepJobId && lastJobs.some((j) => j.id === deepJobId)) selectJob(deepJobId);
+    });
     connectListEvents();
     void loadRunnerDefaultsUi();
     void loadNotifySettingsUi();
