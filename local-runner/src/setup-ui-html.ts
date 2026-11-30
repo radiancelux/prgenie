@@ -145,6 +145,49 @@ export function setupUiHtml(
     <p class="meta">Resend is configured via server env only (<code>RESEND_API_KEY</code> or <code>PRGENIE_RUNNER_RESEND_KEY_FILE</code>, plus <code>PRGENIE_RUNNER_FROM_EMAIL</code>). Restart <code>prgenie serve</code> after changing env.</p>
     <p class="meta" id="notifyMeta"></p>
   </div>
+  <div class="panel" id="webhookPanel">
+    <h2 style="margin-top:0;">Webhook notify</h2>
+    <p class="meta">Default webhook for jobs that do not pass their own <code>notify</code>. Each event is one JSON POST, kept in a durable outbox and retried for up to 24h; if it still fails, the runner emails (when email notify is on) and the dashboard shows <strong>Notify FAILED</strong>.</p>
+    <label class="block min-w-0">URL
+      <input type="url" id="webhookUrl" class="min-w-0 max-w-full" placeholder="https://…" autocomplete="off" />
+    </label>
+    <label class="block min-w-0">Signing secret (16+ chars; HMAC-SHA256 in <code>X-PRGenie-Signature</code>)
+      <input type="password" id="webhookSecret" class="min-w-0 max-w-full" autocomplete="new-password" />
+    </label>
+    <label class="toggle-row"><input type="checkbox" id="webhookSecretClear" /> Clear stored secret</label>
+    <fieldset class="min-w-0"><legend class="meta">Events</legend>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="changes_remaining" /> Round-cap checkpoint (changes_remaining)</label>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="failed" /> Failed</label>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="stuck" /> Stuck / watchdog stall</label>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="interrupted" /> Interrupted</label>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="stopped" /> Stopped</label>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="approved" /> Approved</label>
+    </fieldset>
+    <p><button type="button" id="webhookTestBtn">Send test notification</button></p>
+    <p class="meta" id="webhookMeta" role="status" aria-live="polite"></p>
+  </div>
+  <div class="panel" id="checkpointPanel">
+    <h2 style="margin-top:0;">Round-cap checkpoint</h2>
+    <p class="meta">The round cap is a checkpoint, not a stop. <strong>wait</strong>: notify and wait for <code>continue_job</code> (reminders until someone continues). <strong>auto</strong>: notify, then add rounds after the timeout unless loop detection flags repeated findings. Never past the ceiling.</p>
+    <label class="block min-w-0">Policy
+      <select id="checkpointMode"><option value="wait">wait</option><option value="auto">auto</option></select>
+    </label>
+    <label class="block min-w-0">Auto-continue after (minutes)
+      <input type="number" id="checkpointAutoAfterMin" min="1" max="1440" step="1" />
+    </label>
+    <label class="block min-w-0">Rounds added per auto-continue
+      <input type="number" id="checkpointAutoExtraRounds" min="1" max="5" step="1" />
+    </label>
+    <label class="block min-w-0">Hard round ceiling
+      <input type="number" id="checkpointMaxTotalRounds" min="1" max="10" step="1" />
+    </label>
+    <label class="block min-w-0">Reminder every (minutes)
+      <input type="number" id="checkpointReminderMin" min="5" max="1440" step="1" />
+    </label>
+    <label class="block min-w-0">Reminders per checkpoint
+      <input type="number" id="checkpointMaxReminders" min="0" max="10" step="1" />
+    </label>
+  </div>
   <div class="panel">
     <h2 style="margin-top:0;">Drivers</h2>
     <div id="drivers"></div>
@@ -447,6 +490,7 @@ export function setupUiHtml(
       if (loaded.envFallbackRecipient) nm.push("Env fallback: " + loaded.envFallbackRecipient);
       if (!loaded.resendConfigured) nm.push(${JSON.stringify(RESEND_ENV_HINT)});
       document.getElementById("notifyMeta").textContent = nm.join(" · ");
+      applyWebhookFromLoaded();
       const sel = document.getElementById("defaultDriver");
       sel.innerHTML = loaded.drivers.map((d) =>
         \`<option value="\${d.id}">\${d.id}</option>\`).join("");
@@ -516,6 +560,8 @@ export function setupUiHtml(
           enabled: document.getElementById("notifyEnabled").checked,
           recipient: document.getElementById("notifyRecipient").value.trim() || null,
         },
+        webhook: webhookPatchFromForm(),
+        checkpointPolicy: checkpointFromForm(),
         drivers,
         presets: { repos: repoPresets },
         jobTypes: {
@@ -575,6 +621,7 @@ export function setupUiHtml(
         document.getElementById("firstRun").style.display = "none";
         renderDrivers(loaded.drivers);
         applyPolicyFromLoaded();
+        applyWebhookFromLoaded();
         renderRepoPresets(loaded.docsSettings?.repoPresets || []);
         fillPresetSelects(
           loaded.docsSettings?.repoPresets || [],
@@ -583,6 +630,73 @@ export function setupUiHtml(
         );
       } catch {
         status.textContent = "Save failed (network).";
+      }
+    };
+
+    function applyWebhookFromLoaded() {
+      const w = (loaded && loaded.webhook) || { url: null, events: [], hasSecret: false, headerNames: [] };
+      document.getElementById("webhookUrl").value = w.url || "";
+      const secretEl = document.getElementById("webhookSecret");
+      secretEl.value = "";
+      secretEl.placeholder = w.hasSecret ? "Stored — leave blank to keep" : "Optional";
+      document.getElementById("webhookSecretClear").checked = false;
+      for (const el of document.querySelectorAll(".webhookEvent")) {
+        el.checked = (w.events || []).includes(el.dataset.event);
+      }
+      const meta = [];
+      if (w.headerNames && w.headerNames.length) meta.push("Extra headers: " + w.headerNames.join(", ") + " (set via API/MCP)");
+      document.getElementById("webhookMeta").textContent = meta.join(" · ");
+      const c = (loaded && loaded.checkpointPolicy) || {};
+      document.getElementById("checkpointMode").value = c.mode || "wait";
+      document.getElementById("checkpointAutoAfterMin").value = Math.round((c.autoContinueAfterMs || 1800000) / 60000);
+      document.getElementById("checkpointAutoExtraRounds").value = c.autoExtraRounds || 2;
+      document.getElementById("checkpointMaxTotalRounds").value = c.maxTotalRounds || 10;
+      document.getElementById("checkpointReminderMin").value = Math.round((c.reminderIntervalMs || 3600000) / 60000);
+      document.getElementById("checkpointMaxReminders").value = c.maxReminders ?? 2;
+    }
+
+    function webhookPatchFromForm() {
+      const events = [...document.querySelectorAll(".webhookEvent")].filter((el) => el.checked).map((el) => el.dataset.event);
+      const patch = { url: document.getElementById("webhookUrl").value.trim() || null };
+      if (events.length) patch.events = events;
+      const secret = document.getElementById("webhookSecret").value.trim();
+      if (document.getElementById("webhookSecretClear").checked) patch.secret = null;
+      else if (secret) patch.secret = secret;
+      return patch;
+    }
+
+    function checkpointFromForm() {
+      const num = (id) => Math.trunc(Number(document.getElementById(id).value));
+      return {
+        mode: document.getElementById("checkpointMode").value === "auto" ? "auto" : "wait",
+        autoContinueAfterMs: num("checkpointAutoAfterMin") * 60000,
+        autoExtraRounds: num("checkpointAutoExtraRounds"),
+        maxTotalRounds: num("checkpointMaxTotalRounds"),
+        reminderIntervalMs: num("checkpointReminderMin") * 60000,
+        maxReminders: num("checkpointMaxReminders"),
+      };
+    }
+
+    document.getElementById("webhookTestBtn").onclick = async () => {
+      const meta = document.getElementById("webhookMeta");
+      const url = document.getElementById("webhookUrl").value.trim();
+      const secret = document.getElementById("webhookSecret").value.trim();
+      const saved = (loaded && loaded.webhook && loaded.webhook.url) || "";
+      // Unsaved URL or secret: test what is typed; otherwise the saved webhook (with its secret).
+      const body = url && (url !== saved || secret) ? { url, ...(secret ? { secret } : {}) } : {};
+      meta.textContent = "Sending test…";
+      try {
+        const res = await fetch("/api/notify/test", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          meta.textContent = "Test failed: " + (data.error || res.status);
+          return;
+        }
+        meta.textContent = data.ok
+          ? "Test delivered to " + data.target + " (HTTP " + data.status + (data.signed ? ", signed" : ", unsigned") + ")."
+          : "Test FAILED for " + data.target + ": " + (data.error || "unknown error");
+      } catch {
+        meta.textContent = "Test failed (network).";
       }
     };
 

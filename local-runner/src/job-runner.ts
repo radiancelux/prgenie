@@ -34,6 +34,8 @@ import {
   resolveNotifyRecipient,
 } from "./notify-settings.js";
 import { loadJob, readLogTail, saveJob } from "./store.js";
+import { deliverDueNotifications, enqueueJobTransition } from "./notify-outbox.js";
+import { recordReviewRound } from "./round-history.js";
 import type { JobEvent, JobRecord, JobStage } from "./types.js";
 import { sumTokenUsageFromLog } from "./usage.js";
 import {
@@ -147,42 +149,16 @@ async function readPromptFile(
   }
 }
 
-const NOTIFY_DEDUP_MAX = 500;
-/** Last notified event per job, oldest evicted first (Map keeps insertion order). */
-const notifyDedup = new Map<string, string>();
-
-function rememberNotified(jobId: string, eventKey: string): void {
-  notifyDedup.delete(jobId);
-  notifyDedup.set(jobId, eventKey);
-  while (notifyDedup.size > NOTIFY_DEDUP_MAX) {
-    const oldest = notifyDedup.keys().next().value;
-    if (oldest === undefined) break;
-    notifyDedup.delete(oldest);
-  }
-}
-
+/** Progress emails (PR opened / pushed). Terminal and attention events go through the outbox. */
 async function notify(
   config: RunnerConfig,
   job: JobRecord,
   headline: string,
   fetchImpl?: FetchFn,
-  eventKey?: string,
 ): Promise<void> {
   const settings = await loadNotifySettings(config.dataDir);
-  const full = await loadSettings(config.dataDir);
   const to = resolveNotifyRecipient(config, settings);
   if (!to || !config.resendApiKey) return;
-  if (eventKey) {
-    const prev = notifyDedup.get(job.id);
-    if (prev === eventKey) return;
-    rememberNotified(job.id, eventKey);
-  }
-  const failureLike = /failed|stuck|watchdog/i.test(headline);
-  if (failureLike) {
-    if (/stuck/i.test(headline) && !full.notifyEvents.onStuck) return;
-    if (/failed/i.test(headline) && !full.notifyEvents.onFailed) return;
-    if (/watchdog/i.test(headline) && !full.notifyEvents.onWatchdogExhausted) return;
-  }
   const html = formatJobEmailHtml({
     headline,
     prUrl: job.prUrl,
@@ -197,6 +173,42 @@ async function notify(
   );
   if (!result.ok) {
     job.error = setJobError(job.error, `email: ${result.error}`);
+  }
+}
+
+const NOTIFY_STAGES = new Set<JobStage>([
+  "approved",
+  "changes_remaining",
+  "failed",
+  "stuck",
+  "stopped",
+  "interrupted",
+]);
+
+/**
+ * Durable notify for an attention/terminal transition (#277): record it in the outbox, then try
+ * one immediate send. Retries, reminders and the email fallback belong to the runner's
+ * NotifyService; a delivery problem never fails the job and costs at most one bounded attempt.
+ */
+async function notifyTransition(
+  config: RunnerConfig,
+  job: JobRecord,
+  cb?: JobCallbacks,
+): Promise<void> {
+  if (!NOTIFY_STAGES.has(job.stage)) return;
+  try {
+    const res = await enqueueJobTransition(config, job);
+    if (!res.created || !res.record?.deliveries.length) return;
+    await deliverDueNotifications(config, {
+      jobId: job.id,
+      idempotencyKey: res.record.idempotencyKey,
+      fetchImpl: cb?.fetchImpl,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await runnerLog(cb, job, `[notify] could not queue notification: ${msg}`).catch(
+      () => undefined,
+    );
   }
 }
 
@@ -467,6 +479,7 @@ async function setStage(
   if (stage !== "building") job.statusDetail = null;
   await persistJob(config, job, control);
   emit(cb, job, { type: "stage", stage, reviewRound: job.reviewRound });
+  await notifyTransition(config, job, cb);
 }
 
 /** Exported for tests; the job loop is the only production caller. */
@@ -543,14 +556,8 @@ export async function runFixStage(
   }
   if (!fixRun || fixRun.code !== 0) {
     if (!fixRun) {
+      job.error = setJobError(job.error, "Watchdog exhausted (fix)");
       await setStage(config, job, "stuck", control, callbacks);
-      await notify(
-        config,
-        job,
-        `Watchdog exhausted (fix): ${job.input.branch}`,
-        callbacks?.fetchImpl,
-        "watchdog-fix",
-      );
     } else {
       job.error = `fixer exited ${fixRun.code}`;
       await setStage(config, job, "failed", control, callbacks);
@@ -564,7 +571,6 @@ export async function runFixStage(
       job.error = `Merge of ${mergeConflict.base} was not resolved by the fix agent: ${check.reason}${files ? ` (${files})` : ""}. Resolve the conflicts in ${wt} by merging (not rebasing), commit the merge, push the branch, then continue_job.`;
       await runnerLog(callbacks, job, `[runner] ${job.error}`);
       await setStage(config, job, "failed", control, callbacks);
-      await notify(config, job, `Job failed: ${job.input.branch}`, callbacks?.fetchImpl, "failed");
       return false;
     }
   }
@@ -699,7 +705,6 @@ export async function runJobLoop(
     job.error = setup.error;
     await log(`[runner] job failed: ${setup.error}`).catch(() => undefined);
     await setStage(config, job, "failed", control, callbacks);
-    await notify(config, job, `Job failed: ${job.input.branch}`, callbacks?.fetchImpl, "failed");
     return;
   }
   if (setup.kind === "none") return runJobLoopInner(config, job, control, callbacks);
@@ -914,14 +919,8 @@ async function runJobLoopInner(
           if (await checkStop()) return;
           if (!result || result.code !== 0) {
             if (!result) {
+              job.error = setJobError(job.error, "Watchdog exhausted (build)");
               await setStage(config, job, "stuck", control, callbacks);
-              await notify(
-                config,
-                job,
-                `Watchdog exhausted: ${job.input.branch}`,
-                callbacks?.fetchImpl,
-                "watchdog",
-              );
               return;
             }
             job.error = `implementor exited ${result.code}`;
@@ -1019,12 +1018,6 @@ async function runJobLoopInner(
           if (noPr.kind === "complete") {
             job.error = null;
             await setStage(config, job, "approved", control, callbacks);
-            await notify(
-              config,
-              job,
-              `Job finished (no PR): ${job.input.branch}`,
-              callbacks?.fetchImpl,
-            );
             emit(callbacks, job, { type: "done", stage: "approved" });
             return;
           }
@@ -1042,12 +1035,6 @@ async function runJobLoopInner(
           if (isTransientPrEnsureError(ensurePrError)) {
             job.postBuildPendingPr = true;
             await setStage(config, job, "failed", control, callbacks);
-            await notify(
-              config,
-              job,
-              `GitHub rate limit opening PR (transient): ${job.input.branch}`,
-              callbacks?.fetchImpl,
-            );
             return;
           }
           job.postBuildPendingPr = true;
@@ -1139,14 +1126,8 @@ async function runJobLoopInner(
       if (await checkStop()) return;
       if (!reviewRun || reviewRun.code !== 0) {
         if (!reviewRun) {
+          job.error = setJobError(job.error, "Watchdog exhausted (review)");
           await setStage(config, job, "stuck", control, callbacks);
-          await notify(
-            config,
-            job,
-            `Watchdog exhausted (review): ${job.input.branch}`,
-            callbacks?.fetchImpl,
-            "watchdog-review",
-          );
           return;
         }
         job.error = `reviewer exited ${reviewRun.code}`;
@@ -1253,6 +1234,12 @@ async function runJobLoopInner(
         return;
       }
       job.lastVerdict = verdict;
+      await recordReviewRound(job, {
+        verdict,
+        reviewerText: reviewerFinalText(reviewRun.output, outputFormat),
+        cwd: wt,
+        headSha: job.dryRun ? null : await readHeadSha(wt).catch(() => null),
+      }).catch(() => undefined);
       await persistJob(config, job, control);
 
       if (verdict === "APPROVE") {
@@ -1267,7 +1254,6 @@ async function runJobLoopInner(
           job.approveHeadSha = await readHeadSha(wt);
         }
         await setStage(config, job, "approved", control, callbacks);
-        await notify(config, job, `Loop approved: ${job.input.branch}`, callbacks?.fetchImpl);
         await persistJob(config, job, control);
         emit(callbacks, job, { type: "done", stage: "approved" });
         callbacks?.onPrLinked?.(job.id);
@@ -1277,12 +1263,6 @@ async function runJobLoopInner(
       // CHANGES
       if (job.reviewRound >= job.maxRounds) {
         await setStage(config, job, "changes_remaining", control, callbacks);
-        await notify(
-          config,
-          job,
-          `Loop ended with changes remaining: ${job.input.branch}`,
-          callbacks?.fetchImpl,
-        );
         emit(callbacks, job, { type: "done", stage: "changes_remaining" });
         return;
       }
@@ -1311,7 +1291,6 @@ async function runJobLoopInner(
     // Keep the reason in the job log too: continue_job clears job.error (#239).
     await runnerLog(callbacks, job, `[runner] job failed: ${job.error}`).catch(() => undefined);
     await setStage(config, job, "failed", control, callbacks);
-    await notify(config, job, `Job failed: ${job.input.branch}`, callbacks?.fetchImpl, "failed");
   } finally {
     if (!job.dryRun && job.worktreePath && (job.stage === "failed" || job.stage === "stopped")) {
       await maybeCleanupJobWorktree(config, job);

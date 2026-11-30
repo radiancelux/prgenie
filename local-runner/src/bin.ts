@@ -53,7 +53,7 @@ async function cmdServe(): Promise<void> {
   );
   await new Promise<void>((resolve) => {
     process.on("SIGINT", () => {
-      engine.ciWatcher.stop();
+      engine.stopBackground();
       void server.shutdown().then(resolve);
     });
   });
@@ -73,7 +73,7 @@ async function cmdMcpStdio(): Promise<void> {
   );
   // Client hung up: drop the CI poll interval so the process exits once in-flight jobs settle
   // instead of lingering as an orphan under npx.
-  engine.ciWatcher.stop();
+  engine.stopBackground();
 }
 
 async function cmdInit(): Promise<void> {

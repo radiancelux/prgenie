@@ -21,6 +21,22 @@ export type JobWorkerState = {
 
 export type JobProfile = "code" | "docs" | "compute";
 
+/** Job notify events (#277): one per attention/terminal stage transition. */
+export type JobNotifyEvent =
+  "approved" | "changes_remaining" | "failed" | "stuck" | "stopped" | "interrupted";
+
+/**
+ * Per-job (or runner-default) webhook target (#277). `secret` signs each POST (HMAC-SHA256);
+ * `headers` are sent as-is (e.g. a receiver's sender key). Both are masked in API views.
+ */
+export type JobNotifyConfig = {
+  url: string;
+  secret?: string;
+  headers?: Record<string, string>;
+  /** Events to send; omitted means every {@link JobNotifyEvent}. */
+  events?: JobNotifyEvent[];
+};
+
 export type JobStageModelKey = "build" | "review" | "rereview" | "fix" | "challenger";
 
 export type JobStageModels = {
@@ -32,6 +48,36 @@ export type JobStageModels = {
 };
 
 export type JobStageModelsInput = Partial<JobStageModels>;
+
+/** One review round, recorded after its verdict (#277). */
+export type JobRoundSummary = {
+  round: number;
+  verdict: "APPROVE" | "CHANGES";
+  at: string;
+  /** Short reviewer findings (bullets from the reviewer's final message), redacted and capped. */
+  findings: string[];
+  /** Files changed since the previous round's head (round 1: since the base). Capped. */
+  filesChanged: string[];
+  filesChangedTruncated?: boolean;
+  headSha: string | null;
+};
+
+/** What happens at the round cap (#277): `wait` for a PM/owner, or `auto` continue. */
+export type CheckpointMode = "wait" | "auto";
+
+export type CheckpointPolicy = {
+  mode: CheckpointMode;
+  /** `auto`: continue after this long with no continue_job (ms). */
+  autoContinueAfterMs: number;
+  /** `auto`: rounds added per auto-continue. */
+  autoExtraRounds: number;
+  /** Hard ceiling on maxRounds; auto never goes past it (and continue_job cannot pass 10). */
+  maxTotalRounds: number;
+  /** A waiting checkpoint re-notifies after this long (ms). */
+  reminderIntervalMs: number;
+  /** Reminders per checkpoint (0 = none). */
+  maxReminders: number;
+};
 
 export interface JobInput {
   repoPath: string;
@@ -79,6 +125,13 @@ export interface JobInput {
   arenaCandidates?: number;
   /** Per-candidate model overrides for arena fan-out (#250). */
   arenaCandidateModels?: string[];
+  /**
+   * Webhook for attention/terminal transitions (#277). Overrides the runner default
+   * (`settings.webhook`); `false` turns the webhook off for this job. Kept across continue_job.
+   */
+  notify?: JobNotifyConfig | false;
+  /** Per-job checkpoint override (#277); merged over the runner's `checkpointPolicy`. */
+  checkpointPolicy?: Partial<CheckpointPolicy>;
 }
 
 export interface TokenUsage {
@@ -262,6 +315,15 @@ export interface JobRecord {
    * continue_job resumes at the PR step instead of re-running the implementor.
    */
   postBuildPendingPr?: boolean;
+  /**
+   * Bumped by `saveJob` each time the persisted stage changes (#277). Notify events key on it so
+   * each transition is sent exactly once, even when the runner restarts in between.
+   */
+  stageSeq?: number;
+  /** Per review round: verdict, findings and files touched (#277 checkpoint / loop detection). */
+  roundHistory?: JobRoundSummary[];
+  /** ISO time of the last persisted stage change (#277). */
+  stageChangedAt?: string;
 }
 
 export interface ContinueJobArgs {
@@ -301,6 +363,10 @@ export interface StartJobArgs {
   arenaImplement?: boolean;
   arenaCandidates?: number;
   arenaCandidateModels?: string[];
+  /** See {@link JobInput.notify} (#277). */
+  notify?: JobNotifyConfig | false;
+  /** See {@link JobInput.checkpointPolicy} (#277). */
+  checkpointPolicy?: Partial<CheckpointPolicy>;
 }
 
 export type JobEvent =

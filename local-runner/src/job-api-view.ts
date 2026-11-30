@@ -1,5 +1,7 @@
 import { workerBudgetForJob } from "./job-worker-monitor.js";
 import type { JobRecord } from "./types.js";
+import { maskJobNotify } from "./notify-config.js";
+import type { JobNotificationView } from "./notify-outbox.js";
 
 const ACTIVE_STAGES = new Set(["building", "reviewing", "fixing"]);
 
@@ -16,7 +18,24 @@ export type JobPublicView = JobRecord & {
   /** True once an active stage has used {@link WATCHDOG_CAP_APPROACH_RATIO} of its stage budget. */
   watchdogCapApproaching: boolean;
   logTail?: string;
+  /** Notify deliveries for this job (#277): pending / delivered / failed per channel. */
+  notifications?: JobNotificationView[];
+  /** Worst current delivery state, for a dashboard badge (#277). */
+  notifyStatus?: "failed" | "pending" | "delivered" | null;
 };
+
+/** Badge for the latest transition: failed beats pending beats delivered. */
+export function summarizeNotifyStatus(
+  views: JobNotificationView[] | undefined,
+): "failed" | "pending" | "delivered" | null {
+  if (!views?.length) return null;
+  // Only the latest transition counts: an old failure should not shadow later deliveries.
+  const latestSeq = Math.max(...views.map((v) => v.stageSeq));
+  const latest = views.filter((v) => v.stageSeq === latestSeq);
+  if (latest.some((v) => v.status === "failed")) return "failed";
+  if (latest.some((v) => v.status === "pending")) return "pending";
+  return "delivered";
+}
 
 /** True when the live stage is near the worker monitor's stage budget (or already past it). */
 export function watchdogCapApproaching(job: JobRecord, nowMs = Date.now()): boolean {
@@ -72,7 +91,7 @@ export function jobActivityMessage(job: JobRecord, nowMs = Date.now()): string |
 
 export function enrichJobPublicView(
   job: JobRecord,
-  extra?: { logTail?: string; nowMs?: number },
+  extra?: { logTail?: string; nowMs?: number; notifications?: JobNotificationView[] },
 ): JobPublicView {
   const nowMs = extra?.nowMs ?? Date.now();
   const queued = Boolean(job.queueState?.queued);
@@ -81,6 +100,8 @@ export function enrichJobPublicView(
   const activityMessage = jobActivityMessage(job, nowMs);
   const base = { ...job } as JobRecord & { branch?: string | null };
   delete base.branch;
+  // Webhook secret and header values stay on disk only (#277).
+  if (job.input?.notify) base.input = { ...job.input, notify: maskJobNotify(job.input.notify) };
   return {
     ...base,
     branch,
@@ -89,5 +110,11 @@ export function enrichJobPublicView(
     activityMessage,
     watchdogCapApproaching: watchdogCapApproaching(job, nowMs),
     ...(extra?.logTail !== undefined ? { logTail: extra.logTail } : {}),
+    ...(extra?.notifications !== undefined
+      ? {
+          notifications: extra.notifications,
+          notifyStatus: summarizeNotifyStatus(extra.notifications),
+        }
+      : {}),
   };
 }

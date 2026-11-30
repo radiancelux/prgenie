@@ -2,6 +2,8 @@ import type { RunnerConfig } from "./config.js";
 import { CiWatcher, type CiTickStats, type CiWatcherDeps } from "./ci-watcher.js";
 import { runJobLoop } from "./job-runner.js";
 import { enrichJobPublicView, watchdogCapApproaching, type JobPublicView } from "./job-api-view.js";
+import { NotifyService, type NotifyServiceOptions } from "./notify-service.js";
+import { notificationsByJob } from "./notify-outbox.js";
 import { JobControl } from "./job-control.js";
 import { assertSteerAllowed } from "./job-steer.js";
 import {
@@ -128,6 +130,8 @@ export class RunnerEngine extends EventEmitter {
   private readonly superviseOptions: WorkerSuperviseOptions;
   private readonly autoContinueOnBoot: boolean;
   private readonly readBootId: () => Promise<string>;
+  /** Durable job notify loop (#277); null when disabled. */
+  readonly notifier: NotifyService | null;
 
   constructor(
     readonly config: RunnerConfig,
@@ -143,6 +147,8 @@ export class RunnerEngine extends EventEmitter {
       autoContinueOnBoot?: boolean;
       /** Test double for `/proc/sys/kernel/random/boot_id`. */
       readBootId?: () => Promise<string>;
+      /** Job notify service options (#277); `false` disables the background loop. */
+      notify?: NotifyServiceOptions | false;
     } = {},
   ) {
     super();
@@ -151,6 +157,27 @@ export class RunnerEngine extends EventEmitter {
     this.superviseOptions = opts.workerSupervisor ?? {};
     this.autoContinueOnBoot = opts.autoContinueOnBoot ?? false;
     this.readBootId = opts.readBootId ?? readMachineBootId;
+    this.notifier =
+      opts.notify === false
+        ? null
+        : new NotifyService(config, {
+            ...(opts.notify ?? {}),
+            continueJob: (id, extraRounds, prompt) => this.continueJob({ id, extraRounds, prompt }),
+          });
+    if (this.notifier) {
+      const notifier = this.notifier;
+      // Any stage change or list change (worker exit, stop, restore) may be a notify transition.
+      this.on("jobs", () => notifier.scanSoon());
+      this.on("event", (_id: string, event: JobEvent) => {
+        if (event.type === "stage" || event.type === "done") notifier.scanSoon();
+      });
+    }
+  }
+
+  /** Stop background loops (CI poll, notify) so the process can exit. */
+  stopBackground(): void {
+    this.ciWatcher.stop();
+    this.notifier?.stop();
   }
 
   private readonly queueOptions = { isRunning: (id: string) => this.isRunning(id) };
@@ -192,6 +219,8 @@ export class RunnerEngine extends EventEmitter {
     }
     await this.drainQueue();
     if (this.watchCi) this.ciWatcher.start();
+    // Back-fills transitions missed while no runner was up and resumes pending sends (#277).
+    void this.notifier?.start();
   }
 
   /** After a reboot, continue `worker_exit` jobs once per boot (queued when the cap is full). */
@@ -440,7 +469,8 @@ export class RunnerEngine extends EventEmitter {
       includeFinished: opts?.includeFinished,
       includeArchived: opts?.includeArchived,
     });
-    return jobs.map((j) => enrichJobPublicView(j));
+    const notes = await notificationsByJob(this.config.dataDir).catch(() => new Map());
+    return jobs.map((j) => enrichJobPublicView(j, { notifications: notes.get(j.id) ?? [] }));
   }
 
   async jobsMeta(): Promise<{
@@ -461,7 +491,8 @@ export class RunnerEngine extends EventEmitter {
     if (!job) return null;
     const { readLogTail } = await import("./store.js");
     const logTail = await readLogTail(job.logPath);
-    return enrichJobPublicView(job, { logTail });
+    const notes = await notificationsByJob(this.config.dataDir).catch(() => new Map());
+    return enrichJobPublicView(job, { logTail, notifications: notes.get(job.id) ?? [] });
   }
 
   async archive(jobId: string): Promise<ArchiveJobResult> {

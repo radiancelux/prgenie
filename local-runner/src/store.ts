@@ -76,6 +76,34 @@ function mergeCiStatus(
   return ciCheckedAtMs(incoming) >= ciCheckedAtMs(onDisk) ? incoming : onDisk;
 }
 
+/**
+ * Number each persisted stage change (#277) so notify events key on `jobId:event:stageSeq` and a
+ * transition is sent once, whichever process saves it and however often the copy is re-saved.
+ */
+export function trackStageTransition(
+  job: JobRecord,
+  onDisk: JobRecord | null,
+  nowIso: string,
+): void {
+  if (!onDisk) {
+    job.stageSeq = job.stageSeq ?? 0;
+    job.stageChangedAt = job.stageChangedAt ?? nowIso;
+    return;
+  }
+  const diskSeq = onDisk.stageSeq ?? 0;
+  if (onDisk.stage !== job.stage) {
+    job.stageSeq = Math.max(diskSeq, job.stageSeq ?? 0) + 1;
+    job.stageChangedAt = nowIso;
+    return;
+  }
+  // Same stage: never let a stale copy roll the counter (or its timestamp) back.
+  if ((job.stageSeq ?? 0) < diskSeq) {
+    job.stageSeq = diskSeq;
+    job.stageChangedAt = onDisk.stageChangedAt;
+  }
+  // A legacy record (no stageSeq on either copy) stays unset until its first real transition.
+}
+
 export async function saveJob(dataDir: string, job: JobRecord): Promise<void> {
   return withStoreLock(dataDir, async () => {
     const loadedAt = job.updatedAt;
@@ -97,6 +125,7 @@ export async function saveJob(dataDir: string, job: JobRecord): Promise<void> {
       // A running worker's copy predates extend_job_watchdog; keep the higher cap and recovery count.
       adoptRaisedWatchdog(job, onDisk);
     }
+    trackStageTransition(job, onDisk, job.updatedAt);
     await atomicWriteJson(livePath, job);
     // The clear is consumed: re-saving this copy after a new claim must not wipe that claim.
     if (job.worker === null) delete job.worker;
@@ -433,6 +462,8 @@ export async function createJob(
     ...(args.arenaCandidateModels?.length
       ? { arenaCandidateModels: args.arenaCandidateModels }
       : {}),
+    ...(args.notify !== undefined ? { notify: args.notify } : {}),
+    ...(args.checkpointPolicy ? { checkpointPolicy: args.checkpointPolicy } : {}),
   };
   const interrogateReview =
     args.interrogateReview !== undefined ? args.interrogateReview : settings.interrogateReview;
