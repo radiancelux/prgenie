@@ -180,10 +180,61 @@ export async function restCreateDraftPull(
     return { ok: false, error: err.slice(0, 400), transient: true };
   }
   if (isPrAlreadyExistsMessage(err) || isGitHubValidation422(res)) {
-    const existing = await restFindOpenPrForBranch(cwd, branch, repoSlug, gh);
+    const existing =
+      (await restFindOpenPrForBranch(cwd, branch, repoSlug, gh)) ??
+      (await findExistingPrFallback(cwd, branch, repoSlug, gh, err));
     if (existing) return { ok: true, pr: existing };
   }
+  if (isGithubNotFound(res)) {
+    return {
+      ok: false,
+      error:
+        `${err.slice(0, 300)} — GitHub returned 404: the gh account in use cannot see this repo ` +
+        `(check the job's gh account; see githubAccounts in runner settings, #274)`,
+    };
+  }
   return { ok: false, error: err.slice(0, 400) };
+}
+
+function isGithubNotFound(res: GhResult): boolean {
+  return /\b404\b|Not Found/i.test(ghApiCombinedOutput(res));
+}
+
+const PR_URL_RE = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/(\d+)/;
+
+/** PR URL printed in an error (e.g. `gh pr create`: "a pull request for branch ... already exists: <url>"). */
+export function prInfoFromText(text: string): PrInfo | null {
+  const m = text.match(PR_URL_RE);
+  if (!m) return null;
+  return { url: m[0], number: Number(m[1]) };
+}
+
+/**
+ * Second way to find the branch's PR when the REST `head=` list misses it (#274): the URL in a
+ * create error, then `gh pr view <branch>` (GraphQL, also matches cross-owner heads). Open PRs only.
+ */
+export async function findExistingPrFallback(
+  cwd: string,
+  branch: string,
+  repoSlug: string | null | undefined,
+  gh: RestGh,
+  errorText = "",
+): Promise<PrInfo | null> {
+  const fromText = prInfoFromText(errorText);
+  if (fromText) return fromText;
+  const slug = resolveRepoSlug(repoSlug, null);
+  const args = ["pr", "view", branch, "--json", "number,url,state"];
+  if (slug?.includes("/")) args.push("--repo", slug);
+  const res = await gh(cwd, args);
+  if (res.code !== 0 || !res.stdout.trim()) return null;
+  try {
+    const row = JSON.parse(res.stdout) as { number?: number; url?: string; state?: string };
+    if ((row.state ?? "").toUpperCase() !== "OPEN") return null;
+    if (typeof row.number === "number" && row.url) return { number: row.number, url: row.url };
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export async function restMarkPullReady(

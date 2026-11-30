@@ -5,7 +5,12 @@ import {
   isTransientGithubFailure,
   type GithubRetryBackoffInfo,
 } from "./github-rate-limit.js";
-import { resolveRepoSlug, restCreateDraftPull, restFindOpenPrForBranch } from "./github-rest.js";
+import {
+  findExistingPrFallback,
+  resolveRepoSlug,
+  restCreateDraftPull,
+  restFindOpenPrForBranch,
+} from "./github-rest.js";
 
 export type PostBuildPrHooks = {
   log?: (line: string) => void | Promise<void>;
@@ -124,10 +129,12 @@ export async function createDraftPr(
   const created = await restCreateDraftPull(cwd, branch, title, base, repoSlug, gh);
   if (created.ok) return created;
 
-  if (!created.ok && created.transient) {
-    const again = await restFindOpenPrForBranch(cwd, branch, repoSlug, gh);
-    if (again) return { ok: true, pr: again };
-  }
+  // The agent (or a parallel continue) may have opened the PR meanwhile, or the create error may
+  // carry its URL: adopt rather than fail on any create error (#274; #221 only covered 422/transient).
+  const again =
+    (await restFindOpenPrForBranch(cwd, branch, repoSlug, gh)) ??
+    (await findExistingPrFallback(cwd, branch, repoSlug, gh, created.error));
+  if (again) return { ok: true, pr: again };
   return created;
 }
 

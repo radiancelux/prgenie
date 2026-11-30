@@ -105,6 +105,16 @@ With **`interrogateReview`** enabled (runner settings and/or per job), the prima
 
 With **`arenaImplement`** enabled (runner settings and/or per job `start_job`), the **build** stage fans out **N** parallel implementors (default **2**, max **4**), each in its own worktree on a temporary `branch--arena-c*` ref. Candidates see only the task; an internal rubric and synthesis step pick a base, hand-graft at most one or two strong parts from losers, and verify with the same **`PROVE: EVIDENCE`** bar. The draft PR is opened only from the job’s main branch worktree; arena worktrees are removed afterward. Silent or empty candidates drop out; the job continues when at least two survive, otherwise it fails clearly. Expect roughly **N+1× build-stage model time and cost** (N candidates plus one synthesis pass). Optional **`arenaCandidateModels`** overrides per seat.
 
+### GitHub accounts per job
+
+Each code job runs as the gh account that can access its repo, without touching gh's global active account (#274). Before the build stage, the runner resolves the account in this order:
+
+1. **`githubAccounts`** in runner settings, keyed by owner or `owner/repo` (an exact repo key beats the owner key), for example `{"southline-tech": "ccc-radiancelux"}`. A mapped account that can't see the repo fails the job; the runner doesn't fall back to another account.
+2. A `GH_TOKEN` or `GITHUB_TOKEN` already set in the runner's environment.
+3. Every account in `gh auth status`, starting with the active one. Accounts with push access win over read-only ones.
+
+If no account can reach the repo, the job fails before any agent starts, and the error lists each account it tried with GitHub's response. The chosen token goes to the job's runner `gh` and `git` calls and its agent processes only through `GH_TOKEN` and `GITHUB_TOKEN`. Git https auth for github.com goes through `gh auth git-credential`. Each job also gets its own `GH_CONFIG_DIR` under `<dataDir>/gh-config/<jobId>`, which holds your `config.yml` but never `hosts.yml`, so an agent's `gh auth switch` can't change the account for other jobs or for you. Agents are also told not to switch accounts. As a backstop, after every agent stage the runner checks whether the global active account changed; if it did, the runner switches it back and logs a warning. Set `PRGENIE_RUNNER_GH_IDENTITY=off` to turn all of this off. SSH remotes still use your SSH key for git.
+
 ### Docs mode
 
 Non-technical **docs** jobs worktree a **user-configured** business/policy repo (Setup presets + default for `docs`, or per-job `repoPath` / `remote` override). They use built-in implement/review prompts (`docsTemplate`: marketing, policy, research) and open **draft Markdown PRs**. GitHub Actions CI is **not** waited on; optional **doc checks** (markdown lint on changed `.md`) show as **Doc checks** on the dashboard. Draft→ready still requires **`VERDICT: APPROVE`** on the current HEAD and doc checks green (or N/A when disabled). No auto-merge.
