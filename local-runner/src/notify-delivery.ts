@@ -5,6 +5,7 @@ import { runnerCliVersion } from "./version.js";
 import type { JobNotifyEvent } from "./types.js";
 import type { CheckpointInfo } from "./job-checkpoint.js";
 import type { BudgetInfo, NotifyTokens } from "./token-budget.js";
+import type { NotifyLocalReview } from "./local-review.js";
 
 /** Webhook body (#277). Stable across retries; only headers change per attempt. */
 export type JobNotifyPayload = {
@@ -51,6 +52,11 @@ export type JobNotifyPayload = {
   budget?: BudgetInfo;
   /** Token usage so far (#280): totals, budget, by stage and per review round. */
   tokens?: NotifyTokens;
+  /**
+   * Local review mode: the latest round's verdict and feedback (tail, capped), since it is not on
+   * the PR. `postedToPr` flags a reviewer that wrote to GitHub anyway.
+   */
+  localReview?: NotifyLocalReview;
   /** Reminder number (1, 2, …) when this re-notifies a checkpoint nobody continued. */
   reminder?: number;
 };

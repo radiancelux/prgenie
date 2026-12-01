@@ -176,6 +176,12 @@ export const RUNNER_MCP_TOOLS = [
           description:
             "Scoped review mode: the reviewer splits findings into IN-SCOPE (blocking) and FOLLOW-UPS (outside this PR's scope). Follow-ups are filed (see followUpTarget) and never block: a CHANGES round whose findings are all follow-ups is treated as APPROVE. Default from runner settings (off).",
         },
+        reviewOutput: {
+          type: "string",
+          enum: ["pr", "local"],
+          description:
+            'Where review output goes. "pr" (default from settings, normally pr): the reviewer posts one PR comment with its verdict. "local": review never writes to GitHub. The verdict and full feedback stay in runner state (roundHistory[].feedback, dashboard), go straight into the fix prompt, and are included in notify payloads (localReview). Nothing is posted by review, interrogate review or scoped-review follow-ups (follow-ups stay local; followUpTarget "issue" is rejected with local). A gh guard refuses write commands for the review agent and the runner flags any comment that appears anyway. The PR, pushes and CI watch work as usual.',
+        },
         followUpTarget: {
           type: "string",
           enum: ["issue", "comment"],
@@ -319,7 +325,7 @@ export const RUNNER_MCP_TOOLS = [
   {
     name: "settings",
     description:
-      "Read runner settings (no arguments) or patch defaults/drivers/watchdog/webhook/checkpointPolicy, tokenBudget (default per-job token budget; null for none) and scopedReview {enabled, followUpTarget: issue|comment} (same fields as PATCH /api/settings).",
+      "Read runner settings (no arguments) or patch defaults/drivers/watchdog/webhook/checkpointPolicy, tokenBudget (default per-job token budget; null for none) scopedReview {enabled, followUpTarget: issue|comment} and reviewOutput (pr|local; local keeps review off GitHub) (same fields as PATCH /api/settings).",
     inputSchema: {
       type: "object",
       properties: {

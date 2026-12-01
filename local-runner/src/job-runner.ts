@@ -38,6 +38,14 @@ import { deliverDueNotifications, enqueueJobTransition } from "./notify-outbox.j
 import { recordReviewRound } from "./round-history.js";
 import type { JobBudgetPause, JobEvent, JobRecord, JobStage } from "./types.js";
 import { ghRaw } from "./github.js";
+import {
+  capFeedback,
+  ghGuardEnv,
+  isLocalReview,
+  localFixSection,
+  localizeReviewPrompt,
+  priorLocalFeedbackSection,
+} from "./local-review.js";
 import { sumTokenUsageFromLog } from "./usage.js";
 import { accountStageTokens, budgetExhausted, jobTokensUsed } from "./token-budget.js";
 import {
@@ -108,6 +116,7 @@ import {
 import { arenaImplementEnabled } from "./arena-implement.js";
 import {
   currentJobEnv,
+  jobProcessEnv,
   runAfterAgentStageHook,
   runWithJobEnv,
   type JobEnvContext,
@@ -303,6 +312,8 @@ async function runAgentStage(
   opts: Parameters<AgentRunner["run"]>[0],
   timing?: WatchdogTiming,
   runModel?: { key?: keyof ResolvedStageModels; model?: string },
+  /** Extra env for the agent process only (local review gh guard); runner gh calls keep theirs. */
+  agentEnv?: Record<string, string> | null,
 ): Promise<{ code: number; output: string } | null> {
   const policy = () => watchdogPolicyForJob(job, settings);
   job.watchdog = job.watchdog ?? {
@@ -393,7 +404,13 @@ async function runAgentStage(
         const prompt = currentJobEnv()?.ghAccount
           ? withGhAccountPromptRule(opts.prompt)
           : opts.prompt;
-        return await runner.run({ ...opts, prompt, model });
+        const run = () => runner.run({ ...opts, prompt, model });
+        if (!agentEnv) return await run();
+        const ctx = currentJobEnv();
+        return await runWithJobEnv(
+          { ...(ctx ?? {}), env: { ...(ctx?.env ?? {}), ...agentEnv } },
+          run,
+        );
       } finally {
         runner.off("line", onLine);
         job.runtime = null;
@@ -620,9 +637,11 @@ export async function runFixStage(
     (mergeConflict
       ? `\n\n${mergeConflictFixSection(mergeConflict.base, mergeConflict.files, mergeConflict.resumed)}`
       : "");
+  // Local review: the fixer gets the review text here; it is not on the PR.
+  const localSection = isLocalReview(job, settings) ? localFixSection(job) : "";
   const fixFull = fixSteer
-    ? `${fixPrompt}\n\nPR: ${prLabel}${conflictSection}\n\n--- steer ---\n${fixSteer}`
-    : `${fixPrompt}\n\nPR: ${prLabel}${conflictSection}`;
+    ? `${fixPrompt}\n\nPR: ${prLabel}${conflictSection}${localSection}\n\n--- steer ---\n${fixSteer}`
+    : `${fixPrompt}\n\nPR: ${prLabel}${conflictSection}${localSection}`;
 
   const fixRun = await runAgentStage(
     runner,
@@ -1211,7 +1230,14 @@ async function runJobLoopInner(
       if (reviewBase) reviewPrompt += baseBranchPromptSection(reviewBase, "reviewing");
       if (interrogate) reviewPrompt += INTERROGATE_PRIMARY_REVIEW_SUPPLEMENT;
       if (scopedOn) reviewPrompt += SCOPED_REVIEW_SUPPLEMENT;
+      const localReview = isLocalReview(job, settings);
+      let reviewAgentEnv: Record<string, string> | null = null;
+      if (localReview) {
+        reviewPrompt = localizeReviewPrompt(reviewPrompt) + priorLocalFeedbackSection(job);
+        reviewAgentEnv = await ghGuardEnv(config.dataDir, jobProcessEnv().PATH).catch(() => null);
+      }
       let interrogateVerified = 0;
+      let interrogateCombined: string | null = null;
       const reviewSteer = control.drainSteer();
       const prLabel = job.dryRun ? "(dry run — simulated PR)" : String(job.prUrl);
       const reviewFull = reviewSteer
@@ -1237,6 +1263,8 @@ async function runJobLoopInner(
           driverEntry,
         },
         callbacks?.watchdogTiming,
+        undefined,
+        reviewAgentEnv,
       );
       if (await checkStop()) return;
       if (!reviewRun || reviewRun.code !== 0) {
@@ -1255,16 +1283,20 @@ async function runJobLoopInner(
         verdict = job.reviewRound >= job.maxRounds ? "APPROVE" : "CHANGES";
       } else if (job.prNumber != null) {
         const prNumber = job.prNumber;
-        const githubVerdict = await fetchPrVerdictSince(wt, prNumber, {
-          sinceIso: reviewRoundStartedAt,
-          afterCommentId: reviewBaselineCommentId,
-          afterReviewId: reviewBaselineReviewId,
-        });
+        // Local review reads the verdict from the reviewer's own message only and never mirrors.
+        const githubVerdict = localReview
+          ? null
+          : await fetchPrVerdictSince(wt, prNumber, {
+              sinceIso: reviewRoundStartedAt,
+              afterCommentId: reviewBaselineCommentId,
+              afterReviewId: reviewBaselineReviewId,
+            });
         const resolved = await resolveReviewVerdict({
           githubVerdict,
           reviewOutput: reviewRun.output,
           outputFormat,
-          mirrorToPr: interrogate ? undefined : (body) => postPrComment(wt, prNumber, body),
+          mirrorToPr:
+            interrogate || localReview ? undefined : (body) => postPrComment(wt, prNumber, body),
           log: (line) => runnerLog(callbacks, job, line),
         });
         verdict = resolved?.verdict ?? null;
@@ -1306,6 +1338,7 @@ async function runJobLoopInner(
             },
             callbacks?.watchdogTiming,
             { key: "challenger", model: challengerModelForJob(job) },
+            reviewAgentEnv,
           );
           if (await checkStop()) return;
           if (!challengerRun || challengerRun.code !== 0) {
@@ -1330,15 +1363,20 @@ async function runJobLoopInner(
             dropped: verifiedRound.dropped,
             verdict,
           });
-          const posted = await postPrComment(wt, prNumber, combined).catch(() => false);
+          interrogateCombined = combined;
+          const posted = localReview
+            ? false
+            : await postPrComment(wt, prNumber, combined).catch(() => false);
           await runnerLog(
             callbacks,
             job,
             `[runner] Interrogate: ${verifiedRound.verified.length} verified finding(s); ` +
               `${verifiedRound.dropped.runnerDroppedCount} dropped on re-run; ` +
-              (posted
-                ? "posted combined review comment."
-                : "could not post combined review comment."),
+              (localReview
+                ? "kept the combined review local."
+                : posted
+                  ? "posted combined review comment."
+                  : "could not post combined review comment."),
           );
         }
       }
@@ -1367,7 +1405,7 @@ async function runJobLoopInner(
           job,
           job.reviewRound,
           fresh,
-          followUpTargetFor(job, settings),
+          localReview ? "local" : followUpTargetFor(job, settings),
           scopedApprove,
           {
             createIssue: (issue) => restCreateIssue(wt, issue, followSlug, ghRaw),
@@ -1383,12 +1421,31 @@ async function runJobLoopInner(
           );
         }
       }
+      let postedToPr = false;
+      if (localReview && !job.dryRun && job.prNumber != null) {
+        // Guard: the reviewer was told not to write to GitHub; record it if it did anyway.
+        const [c, r] = await Promise.all([
+          fetchLatestPrCommentId(wt, job.prNumber).catch(() => 0),
+          fetchLatestPrReviewId(wt, job.prNumber).catch(() => 0),
+        ]);
+        postedToPr = c > (reviewBaselineCommentId ?? c) || r > (reviewBaselineReviewId ?? r);
+        if (postedToPr) {
+          await runnerLog(
+            callbacks,
+            job,
+            "[runner] Local review: a new PR comment or review appeared during the review stage even though review output is local. The runner did not post it; check the reviewer prompt.",
+          );
+        }
+      }
       job.lastVerdict = verdict;
       await recordReviewRound(job, {
         verdict,
         reviewerText,
         cwd: wt,
         headSha: job.dryRun ? null : await readHeadSha(wt).catch(() => null),
+        ...(localReview
+          ? { feedback: capFeedback(interrogateCombined ?? reviewerText), postedToPr }
+          : {}),
         ...(scoped?.structured
           ? {
               findings: scoped.inScope,

@@ -469,11 +469,13 @@ export async function createJob(
     ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}),
     ...(args.scopedReview !== undefined ? { scopedReview: args.scopedReview } : {}),
     ...(args.followUpTarget ? { followUpTarget: args.followUpTarget } : {}),
+    ...(args.reviewOutput ? { reviewOutput: args.reviewOutput } : {}),
     ...(args.base ? { base: args.base } : {}),
   };
   const scopedReview =
     args.scopedReview !== undefined ? args.scopedReview : settings.scopedReview.enabled;
   const followUpTarget = args.followUpTarget ?? settings.scopedReview.followUpTarget;
+  const reviewOutput = args.reviewOutput ?? settings.reviewOutput;
   const interrogateReview =
     args.interrogateReview !== undefined ? args.interrogateReview : settings.interrogateReview;
   const arenaImplement =
@@ -520,6 +522,7 @@ export async function createJob(
         ...(arenaCandidateModels?.length ? { arenaCandidateModels } : {}),
         scopedReview,
         followUpTarget,
+        reviewOutput,
       };
     })(),
     watchdog: {

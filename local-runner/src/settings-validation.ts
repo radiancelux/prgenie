@@ -165,6 +165,7 @@ export function validateTokenBudget(n: unknown, key = "tokenBudget"): number | n
 }
 
 const FOLLOW_UP_TARGETS = ["issue", "comment"] as const;
+const REVIEW_OUTPUTS = ["pr", "local"] as const;
 
 export function validateScopedReviewPatch(raw: unknown): Partial<{
   enabled: boolean;
@@ -309,6 +310,12 @@ export function normalizeStartJobArgs(
   const tokenBudget = validateTokenBudget(raw.tokenBudget);
   const scopedReview = optionalBoolean(raw, "scopedReview");
   const followUpTarget = optionalEnum(raw, "followUpTarget", FOLLOW_UP_TARGETS);
+  const reviewOutput = optionalEnum(raw, "reviewOutput", REVIEW_OUTPUTS);
+  if (reviewOutput === "local" && followUpTarget === "issue") {
+    throw new ValidationError(
+      'followUpTarget "issue" writes to GitHub; local review keeps follow-ups local (omit followUpTarget or use "comment")',
+    );
+  }
 
   const driverForValidation = driver ?? "cursor-agent";
   let stageModels: StartJobArgs["stageModels"];
@@ -372,6 +379,7 @@ export function normalizeStartJobArgs(
   if (tokenBudget !== undefined) args.tokenBudget = tokenBudget;
   if (scopedReview !== undefined) args.scopedReview = scopedReview;
   if (followUpTarget) args.followUpTarget = followUpTarget;
+  if (reviewOutput) args.reviewOutput = reviewOutput;
   if (expectPr === false) args.expectPr = false;
   else if (expectPr === true) args.expectPr = true;
   if (base) args.base = base;
@@ -630,6 +638,10 @@ export function parseSettingsPatch(payload: Record<string, unknown>): SettingsPa
   }
   if (payload.tokenBudget !== undefined) {
     patch.tokenBudget = validateTokenBudget(payload.tokenBudget) ?? null;
+  }
+  if (payload.reviewOutput !== undefined && payload.reviewOutput !== null) {
+    const v = optionalEnum(payload, "reviewOutput", REVIEW_OUTPUTS);
+    if (v) patch.reviewOutput = v;
   }
   if (payload.scopedReview !== undefined && payload.scopedReview !== null) {
     patch.scopedReview = validateScopedReviewPatch(payload.scopedReview);
