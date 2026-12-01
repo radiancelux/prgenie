@@ -45,7 +45,7 @@ import {
   ghGuardEnv,
   isLocalReview,
   localFixSection,
-  localizeReviewPrompt,
+  localizeAgentPrompt,
   priorLocalFeedbackSection,
 } from "./local-review.js";
 import { sumTokenUsageFromLog } from "./usage.js";
@@ -102,7 +102,11 @@ import { git as defaultGit, gh as defaultGh } from "./github.js";
 import { maybeCleanupJobWorktree } from "./worktree-cleanup.js";
 import { readStagePromptFile, type PromptFileBases } from "./prompt-file.js";
 import { reviewRoundSupplement } from "./blast-radius-review.js";
-import { hasProveEvidence, proveEvidenceGateApplies } from "./prove-it-works.js";
+import {
+  agentStageFinalText,
+  hasProveEvidence,
+  proveEvidenceGateApplies,
+} from "./prove-it-works.js";
 import { runPrePushCiGate } from "./pre-push-ci-gate.js";
 import {
   buildCombinedInterrogateComment,
@@ -313,8 +317,23 @@ async function runAgentStage(
   runModel?: { key?: keyof ResolvedStageModels; model?: string },
   /** Extra env for the agent process only (local review gh guard); runner gh calls keep theirs. */
   agentEnv?: Record<string, string> | null,
-): Promise<{ code: number; output: string } | null> {
+): Promise<{ code: number; output: string; postedToPr?: boolean } | null> {
   const policy = () => watchdogPolicyForJob(job, settings);
+  const local = isLocalReview(job, settings);
+  if (local) {
+    opts = { ...opts, prompt: localizeAgentPrompt(opts.prompt, stage) };
+    const agentPath = agentEnv?.PATH ?? currentJobEnv()?.agentEnv?.PATH ?? jobProcessEnv().PATH;
+    const guard = await ghGuardEnv(config.dataDir, agentPath).catch(() => null);
+    if (guard) agentEnv = { ...(agentEnv ?? {}), ...guard };
+  }
+  const prNumber = job.prNumber;
+  const watchPr = local && !job.dryRun && prNumber != null;
+  const baselineCommentId = watchPr
+    ? await fetchLatestPrCommentId(opts.cwd, prNumber).catch(() => undefined)
+    : undefined;
+  const baselineReviewId = watchPr
+    ? await fetchLatestPrReviewId(opts.cwd, prNumber).catch(() => undefined)
+    : undefined;
   job.watchdog = job.watchdog ?? {
     lastActivityAt: null,
     stageStartedAt: null,
@@ -428,7 +447,34 @@ async function runAgentStage(
     job.error = setJobError(job.error, `watchdog: ${wd.reason}`);
     return null;
   }
-  return wd.value;
+  let postedToPr = false;
+  if (watchPr) {
+    const ctxAccount = currentJobEnv()?.ghAccount;
+    const login =
+      ctxAccount && /^[A-Za-z0-9-]+$/.test(ctxAccount)
+        ? ctxAccount
+        : await ghCurrentLogin(opts.cwd).catch(() => null);
+    const added = await fetchNewPrActivityBy(
+      opts.cwd,
+      prNumber!,
+      login,
+      baselineCommentId ?? Number.MAX_SAFE_INTEGER,
+      baselineReviewId ?? Number.MAX_SAFE_INTEGER,
+    ).catch(() => 0);
+    postedToPr = added > 0;
+    if (postedToPr) {
+      job.postedToPr = true;
+      const last = job.roundHistory?.at(-1);
+      if (last) last.postedToPr = true;
+      await runnerLog(
+        undefined,
+        job,
+        `[runner] Local review: a new PR comment or review appeared during the ${stage} stage even though review output is local. The runner did not post it.`,
+      );
+      await persistJob(config, job, control).catch(() => undefined);
+    }
+  }
+  return postedToPr ? { ...wd.value, postedToPr: true } : wd.value;
 }
 
 function emit(cb: JobCallbacks | undefined, job: JobRecord, event: JobEvent): void {
@@ -741,6 +787,15 @@ export async function runFixStage(
     ))
   ) {
     return false;
+  }
+  if (isLocalReview(job, settings)) {
+    const last = job.roundHistory?.at(-1);
+    if (last) {
+      last.fixSummary = capFeedback(agentStageFinalText(fixRun.output, outputFormat));
+      if (fixRun.postedToPr) last.postedToPr = true;
+    }
+    if (fixRun.postedToPr) job.postedToPr = true;
+    await persistJob(config, job, control).catch(() => undefined);
   }
   if (!(await runPrePushGateOrFail(config, job, control, wt, settings, callbacks, "fixing"))) {
     return false;
@@ -1272,12 +1327,8 @@ async function runJobLoopInner(
       if (interrogate) reviewPrompt += INTERROGATE_PRIMARY_REVIEW_SUPPLEMENT;
       if (scopedOn) reviewPrompt += SCOPED_REVIEW_SUPPLEMENT;
       const localReview = isLocalReview(job, settings);
-      let reviewAgentEnv: Record<string, string> | null = null;
       if (localReview) {
-        reviewPrompt = localizeReviewPrompt(reviewPrompt) + priorLocalFeedbackSection(job);
-        // Chain the guard in front of the audit shim so review agents stay audited too (#286).
-        const agentPath = currentJobEnv()?.agentEnv?.PATH ?? jobProcessEnv().PATH;
-        reviewAgentEnv = await ghGuardEnv(config.dataDir, agentPath).catch(() => null);
+        reviewPrompt = reviewPrompt + priorLocalFeedbackSection(job);
       }
       let interrogateVerified = 0;
       let interrogateCombined: string | null = null;
@@ -1306,8 +1357,6 @@ async function runJobLoopInner(
           driverEntry,
         },
         callbacks?.watchdogTiming,
-        undefined,
-        reviewAgentEnv,
       );
       if (await checkStop()) return;
       if (!reviewRun || reviewRun.code !== 0) {
@@ -1382,7 +1431,6 @@ async function runJobLoopInner(
             },
             callbacks?.watchdogTiming,
             { key: "challenger", model: challengerModelForJob(job) },
-            reviewAgentEnv,
           );
           if (await checkStop()) return;
           if (!challengerRun || challengerRun.code !== 0) {
@@ -1465,10 +1513,9 @@ async function runJobLoopInner(
           );
         }
       }
-      let postedToPr = false;
+      let postedToPr = Boolean(reviewRun.postedToPr) || Boolean(job.postedToPr);
       if (localReview && !job.dryRun && job.prNumber != null) {
-        // Guard: the reviewer was told not to write to GitHub; record it if it did anyway. Only
-        // the job's own account counts (#286): CI and other bots may comment meanwhile.
+        // Whole review window (primary + challenger). Only the job's own account counts (#286).
         const ctxAccount = currentJobEnv()?.ghAccount;
         const login =
           ctxAccount && /^[A-Za-z0-9-]+$/.test(ctxAccount)
@@ -1481,8 +1528,9 @@ async function runJobLoopInner(
           reviewBaselineCommentId ?? Number.MAX_SAFE_INTEGER,
           reviewBaselineReviewId ?? Number.MAX_SAFE_INTEGER,
         ).catch(() => 0);
-        postedToPr = added > 0;
+        if (added > 0) postedToPr = true;
         if (postedToPr) {
+          job.postedToPr = true;
           await runnerLog(
             callbacks,
             job,
