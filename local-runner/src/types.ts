@@ -132,6 +132,11 @@ export interface JobInput {
   notify?: JobNotifyConfig | false;
   /** Per-job checkpoint override (#277); merged over the runner's `checkpointPolicy`. */
   checkpointPolicy?: Partial<CheckpointPolicy>;
+  /**
+   * Base branch for a job with no PR yet (e.g. `develop`), used for the new branch, diffs and
+   * merges (#279). Once a PR exists its GitHub `baseRefName` wins.
+   */
+  base?: string;
 }
 
 export interface TokenUsage {
@@ -271,6 +276,11 @@ export interface JobRecord {
   baseRef?: string | null;
   /** Best-effort tip SHA of {@link JobRecord.baseRef}; empty string when it could not be resolved. */
   baseSha?: string | null;
+  /**
+   * PR base branch (`baseRefName`, e.g. `develop`) last synced from GitHub or `input.base` (#279).
+   * Re-read each review/fix round so a retargeted PR is picked up.
+   */
+  prBaseRefName?: string | null;
   repoSlug: string;
   prUrl: string | null;
   prNumber: number | null;
@@ -367,6 +377,8 @@ export interface StartJobArgs {
   notify?: JobNotifyConfig | false;
   /** See {@link JobInput.checkpointPolicy} (#277). */
   checkpointPolicy?: Partial<CheckpointPolicy>;
+  /** See {@link JobInput.base} (#279). */
+  base?: string;
 }
 
 export type JobEvent =

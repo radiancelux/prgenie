@@ -149,9 +149,11 @@ async function changedFiles(
   from: string | null | undefined,
   to: string | null,
   gitFn: GitFn,
+  /** `...` (merge-base) when `from` is the base tip, so base-only commits are not counted (#279). */
+  range: ".." | "..." = "..",
 ): Promise<{ files: string[]; truncated: boolean }> {
   if (!from || !to || from === to) return { files: [], truncated: false };
-  const res = await gitFn(cwd, ["diff", "--name-only", `${from}..${to}`]).catch(() => null);
+  const res = await gitFn(cwd, ["diff", "--name-only", `${from}${range}${to}`]).catch(() => null);
   if (!res || res.code !== 0) return { files: [], truncated: false };
   const all = res.stdout
     .split("\n")
@@ -180,6 +182,7 @@ export async function recordReviewRound(
     from,
     opts.headSha,
     opts.gitFn ?? defaultGit,
+    prior?.headSha ? ".." : "...",
   ).catch(() => ({ files: [], truncated: false }));
   const entry: JobRoundSummary = {
     round: job.reviewRound,

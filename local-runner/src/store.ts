@@ -1,3 +1,4 @@
+import { remoteBaseRef } from "./base-branch.js";
 import { access, mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -464,6 +465,7 @@ export async function createJob(
       : {}),
     ...(args.notify !== undefined ? { notify: args.notify } : {}),
     ...(args.checkpointPolicy ? { checkpointPolicy: args.checkpointPolicy } : {}),
+    ...(args.base ? { base: args.base } : {}),
   };
   const interrogateReview =
     args.interrogateReview !== undefined ? args.interrogateReview : settings.interrogateReview;
@@ -501,7 +503,7 @@ export async function createJob(
           fix: stageResolved.fix,
           challenger: stageResolved.challenger,
         },
-        baseRef: settings.defaultBaseBranch,
+        baseRef: args.base ? remoteBaseRef(args.base) : settings.defaultBaseBranch,
         watchdogInactivityMs: wd.inactivityMs,
         watchdogStageCapMs: wd.stageCapMs,
         watchdogRecoveryAttempts: wd.recoveryAttempts,

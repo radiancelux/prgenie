@@ -77,9 +77,14 @@ export function shouldPollDocChecks(job: JobRecord): boolean {
   return false;
 }
 
-export async function listChangedMarkdownPaths(cwd: string): Promise<string[]> {
-  const base = await git(cwd, ["merge-base", "HEAD", "origin/main"]);
-  let diffArgs = ["diff", "--name-only", "origin/main...HEAD"];
+/** Markdown paths changed vs the merge base with the PR's base ref (#279; default origin/main). */
+export async function listChangedMarkdownPaths(
+  cwd: string,
+  baseRef?: string | null,
+): Promise<string[]> {
+  const ref = baseRef?.trim() || "origin/main";
+  const base = await git(cwd, ["merge-base", "HEAD", ref]);
+  let diffArgs = ["diff", "--name-only", `${ref}...HEAD`];
   if (base.code === 0 && base.stdout.trim()) {
     diffArgs = ["diff", "--name-only", `${base.stdout.trim()}...HEAD`];
   }
@@ -211,6 +216,7 @@ export function rollupDocCheckResult(
 export async function fetchDocChecksStatus(
   cwd: string | null,
   config: DocChecksConfig,
+  baseRef?: string | null,
 ): Promise<Omit<CiStatusInfo, "checkedAt">> {
   if (!config.enabled) {
     return { status: "success", summary: "N/A", source: "doc-checks" };
@@ -223,7 +229,7 @@ export async function fetchDocChecksStatus(
       source: "doc-checks",
     };
   }
-  const paths = await listChangedMarkdownPaths(cwd);
+  const paths = await listChangedMarkdownPaths(cwd, baseRef);
   const result = await runMarkdownDocChecks(cwd, paths);
   const rolled = rollupDocCheckResult(result, config);
   return {
