@@ -39,6 +39,8 @@ export type PrePushCiCheckResult = {
   excerpt: string;
   passed: boolean;
   autoFixed?: boolean;
+  /** SHA of the separate formatting commit the gate made (#290). */
+  formatCommit?: string;
 };
 
 export type PrePushCiGateResult = {
@@ -47,6 +49,8 @@ export type PrePushCiGateResult = {
   skipReason?: string;
   /** Set when the gate could not run for environment reasons (missing tool, failed install). */
   environmentError?: string;
+  /** Set when the gate committed a formatting fix; the branch must be pushed again (#290). */
+  formatCommit?: string;
   results: PrePushCiCheckResult[];
   evidenceText: string;
   error?: string;

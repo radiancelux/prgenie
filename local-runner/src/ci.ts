@@ -10,6 +10,7 @@ import {
   restGetPull,
   type CheckRunRow,
 } from "./github-rest.js";
+import { ciStatusStaleForPushedHead } from "./ci-head.js";
 import { spawnCommand } from "./spawn-cmd.js";
 
 /** Default job list hides merged PRs after this long (still kept on disk). */
@@ -241,6 +242,7 @@ type RestViewOk = {
   pr: GhPrViewFields;
   ciRollup: CiRollupStatus;
   ciSummary: string;
+  headSha: string | null;
 };
 
 type RestViewFail = { ok: false; reason: string };
@@ -306,7 +308,7 @@ async function fetchPrCiViaRest(
     ciSummary = rolled.summary;
   }
 
-  return { ok: true, pr, ciRollup, ciSummary };
+  return { ok: true, pr, ciRollup, ciSummary, headSha: headSha || null };
 }
 
 export type FetchPrCiTarget = {
@@ -342,6 +344,7 @@ export async function fetchPrCiStatus(
     return {
       ...statusFromGhView(restView.pr, restView.ciRollup, restView.ciSummary),
       source: "github",
+      headSha: restView.headSha,
     };
   }
 
@@ -417,6 +420,9 @@ export function shouldPollCi(job: JobRecord, nowMs = Date.now()): boolean {
 
   // A closed (unmerged) PR is terminal: polling it forever burned the REST quota (#236).
   if (job.ciStatus?.status === "closed") return false;
+
+  // The job pushed a commit the recorded status is not for: poll now, not after the interval (#290).
+  if (ciStatusStaleForPushedHead(job)) return true;
 
   if (MERGE_WATCH_STAGES.has(job.stage)) {
     if (job.ciStatus?.status === "pending") return true;

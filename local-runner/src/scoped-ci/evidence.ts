@@ -11,7 +11,11 @@ export function formatPrePushCiEvidence(results: PrePushCiCheckResult[]): string
   const lines = [PROVE_EVIDENCE_HEADING, "Runner pre-push CI (scoped):"];
   for (const r of results) {
     const status = r.passed ? "pass" : "fail";
-    const fix = r.autoFixed ? " (auto-fixed format)" : "";
+    const fix = r.autoFixed
+      ? r.formatCommit
+        ? ` (auto-fixed format, committed ${r.formatCommit.slice(0, 7)})`
+        : " (auto-fixed format)"
+      : "";
     lines.push(`- ${r.name}: exit ${r.exitCode} (${status}${fix})`);
     lines.push(`  scope: ${r.scope}`);
     lines.push(`  $ ${r.command}`);

@@ -10,6 +10,7 @@ import {
   shouldPollDocChecks,
 } from "./doc-checks.js";
 import { syncDraftReadyForJob } from "./draft-pr.js";
+import { pollIsBehindPushedHead } from "./ci-head.js";
 import { resolveJobSpawnCwd } from "./job-cwd.js";
 import { setJobError } from "./job-error.js";
 import { listJobs, loadJob, patchJob } from "./store.js";
@@ -128,7 +129,8 @@ export class CiWatcher {
       if (changed) {
         const { ciStatus, prIsDraft, readyPromotedAt, readyPromoteAttempts } = job;
         const fresh = await patchJob(this.config.dataDir, job.id, (live) => {
-          live.ciStatus = ciStatus;
+          // Keep the pending status for a just-pushed head until GitHub reports on it (#290).
+          if (!(ciStatus && pollIsBehindPushedHead(live, ciStatus))) live.ciStatus = ciStatus;
           if (prIsDraft !== before.prIsDraft) live.prIsDraft = prIsDraft;
           if (readyPromotedAt !== before.readyPromotedAt) live.readyPromotedAt = readyPromotedAt;
           if (readyPromoteAttempts !== before.readyPromoteAttempts) {
