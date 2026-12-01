@@ -1,11 +1,13 @@
 /**
- * Local-only review mode (`reviewOutput: "local"`). Review never writes to GitHub: the verdict
- * and full feedback stay in runner state (roundHistory), go straight into the fix prompt, show on
- * the dashboard and ride along in notify payloads. The PR, pushes and CI watch work as usual.
+ * Local-only review mode (`reviewOutput: "local"`). Nothing is written to GitHub except commits
+ * (and the runner opening or adopting the draft PR, then marking it ready). Review verdict and
+ * feedback, and the fixer's summary, stay in runner state (roundHistory), show on the dashboard,
+ * and ride along in notify payloads.
  *
- * Guards against a reviewer that posts anyway: the prompt says not to, a `gh` shim on the review
- * agent's PATH refuses write commands (POSIX), and the runner checks the PR for new comments or
- * reviews after the stage and records any it finds.
+ * Guards: every agent stage's prompt is rewritten so it does not comment, review, label, or edit
+ * the PR; a `gh` shim on the agent's PATH refuses write commands (POSIX; `git push` and
+ * `gh pr create --draft` still work); the runner itself does not post PR comments; after every
+ * stage the runner checks the PR for new comments or reviews by the job's account (`postedToPr`).
  */
 import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, writeFile } from "node:fs/promises";
@@ -59,7 +61,48 @@ const POSTING_REPLACEMENTS: Array<[RegExp, string]> = [
 export function localizeReviewPrompt(prompt: string): string {
   let out = prompt;
   for (const [re, to] of POSTING_REPLACEMENTS) out = out.replace(re, to);
+  if (out.includes(LOCAL_REVIEW_SUPPLEMENT.trim())) return out;
   return out + LOCAL_REVIEW_SUPPLEMENT;
+}
+
+export const LOCAL_WORK_SUPPLEMENT = `
+
+Local review mode (runner setting): do NOT write anything to GitHub except commits (\`git commit\` / \`git push\`) and, if you still need to open the pull request, \`gh pr create --draft\`. Do not comment, review, label, close, or edit the PR (no \`gh pr comment\`, \`gh pr edit\`, \`gh pr review\`, \`gh issue\`, labels, or \`gh api\` POST/PATCH/PUT/DELETE). This overrides any instruction above to add evidence or a summary to the PR body or a PR comment. Put your summary and any PROVE: EVIDENCE or plan section in your FINAL MESSAGE only; the runner stores it locally and shows it on the dashboard.
+`;
+
+const WORK_POSTING_REPLACEMENTS: Array<[RegExp, string]> = [
+  [
+    /When a PR exists, also add the same evidence to the PR body or a PR comment so the reviewer and fixer can see it\./g,
+    "Put that evidence only in your final message (local review mode: do not add it to the PR body or a PR comment).",
+  ],
+  [
+    /When a PR exists, also add the same evidence to the PR body or a PR comment\./g,
+    "Put that evidence only in your final message (local review mode: do not add it to the PR body or a PR comment).",
+  ],
+  [
+    /When you open or update the PR, also paste the same section into the PR body so reviewers see it\./g,
+    "Put that section only in your final message (local review mode: do not paste it into the PR body).",
+  ],
+  [
+    /When you open or update the PR, also paste the same section into the PR body\./g,
+    "Put that section only in your final message (local review mode: do not paste it into the PR body).",
+  ],
+];
+
+/** Rewrite implement/fix (and other non-review) prompts so they never comment or edit the PR. */
+export function localizeWorkPrompt(prompt: string): string {
+  let out = prompt;
+  for (const [re, to] of WORK_POSTING_REPLACEMENTS) out = out.replace(re, to);
+  if (out.includes(LOCAL_WORK_SUPPLEMENT.trim())) return out;
+  return out + LOCAL_WORK_SUPPLEMENT;
+}
+
+/** Local-mode rewrite for any agent stage (#294). */
+export function localizeAgentPrompt(
+  prompt: string,
+  stage: "building" | "reviewing" | "fixing",
+): string {
+  return stage === "reviewing" ? localizeReviewPrompt(prompt) : localizeWorkPrompt(prompt);
 }
 
 /** Redacted, size-capped reviewer feedback for runner state. */

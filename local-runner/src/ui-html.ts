@@ -614,13 +614,22 @@ export function runnerUiHtml(
 
     /** Local review mode: per-round verdict and feedback kept in runner state (not on the PR). */
     function fmtLocalReviewDetail(j) {
-      const rounds = (j && Array.isArray(j.roundHistory) ? j.roundHistory : []).filter((r) => r.feedback);
-      if (!rounds.length) return "";
+      const rounds = (j && Array.isArray(j.roundHistory) ? j.roundHistory : []).filter((r) => r.feedback || r.fixSummary);
+      const jobWarn = j && j.postedToPr && !rounds.some((r) => r.postedToPr)
+        ? ' <span class="text-amber-300">(a stage posted to the PR anyway)</span>'
+        : "";
+      if (!rounds.length && !jobWarn) return "";
       const items = rounds.slice(-5).reverse().map((r) => {
-        const warn = r.postedToPr ? ' <span class="text-amber-300">(reviewer posted to the PR anyway)</span>' : "";
-        return '<details class="mt-1"><summary class="cursor-pointer text-zinc-300">Round ' + r.round + " · " + escapeAttr(r.verdict) + warn + '</summary><pre class="mt-1 max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">' + escapeAttr(r.feedback) + "</pre></details>";
+        const warn = r.postedToPr ? ' <span class="text-amber-300">(posted to the PR anyway)</span>' : "";
+        const review = r.feedback
+          ? '<pre class="mt-1 max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">' + escapeAttr(r.feedback) + "</pre>"
+          : "";
+        const fix = r.fixSummary
+          ? '<div class="mt-1 text-zinc-500">Fix summary</div><pre class="mt-1 max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">' + escapeAttr(r.fixSummary) + "</pre>"
+          : "";
+        return '<details class="mt-1"><summary class="cursor-pointer text-zinc-300">Round ' + r.round + " · " + escapeAttr(r.verdict) + warn + "</summary>" + review + fix + "</details>";
       });
-      return '<div class="job-local-review mt-2 w-full text-xs text-zinc-400"><span class="text-zinc-300">Local review</span> (not posted to the PR)' + items.join("") + "</div>";
+      return '<div class="job-local-review mt-2 w-full text-xs text-zinc-400"><span class="text-zinc-300">Local review</span> (not posted to the PR)' + jobWarn + items.join("") + "</div>";
     }
     function stepsElHasRunningShell() {
       const el = document.getElementById("logSteps");

@@ -119,7 +119,9 @@ export type JobRoundSummary = {
   scopedApprove?: boolean;
   /** Local review mode: the reviewer's full feedback (redacted, capped); never posted to the PR. */
   feedback?: string;
-  /** Local review mode: new PR comments/reviews appeared during this review stage anyway. */
+  /** Local review mode: the fixer's summary from their final message (redacted, capped). */
+  fixSummary?: string;
+  /** Local review mode: new PR comments/reviews appeared during review or fix of this round. */
   postedToPr?: boolean;
 };
 
@@ -387,6 +389,8 @@ export interface JobRecord {
   tokenUsage: TokenUsage | null;
   ciStatus: CiStatusInfo | null;
   lastVerdict: "APPROVE" | "CHANGES" | null;
+  /** Local review mode: the job's gh account posted a comment or review during an agent stage. */
+  postedToPr?: boolean;
   error: string | null;
   logPath: string;
   steerQueue: string[];
