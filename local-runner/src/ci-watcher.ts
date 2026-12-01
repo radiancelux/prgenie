@@ -114,7 +114,11 @@ export class CiWatcher {
         changed = JSON.stringify(job.ciStatus) !== prev;
       }
 
-      const before = { prIsDraft: job.prIsDraft, readyPromotedAt: job.readyPromotedAt };
+      const before = {
+        prIsDraft: job.prIsDraft,
+        readyPromotedAt: job.readyPromotedAt,
+        readyPromoteAttempts: job.readyPromoteAttempts,
+      };
       const draft = await syncDraft(job, cwd);
       if (draft.changed) {
         job = draft.job;
@@ -122,11 +126,14 @@ export class CiWatcher {
       }
 
       if (changed) {
-        const { ciStatus, prIsDraft, readyPromotedAt } = job;
+        const { ciStatus, prIsDraft, readyPromotedAt, readyPromoteAttempts } = job;
         const fresh = await patchJob(this.config.dataDir, job.id, (live) => {
           live.ciStatus = ciStatus;
           if (prIsDraft !== before.prIsDraft) live.prIsDraft = prIsDraft;
           if (readyPromotedAt !== before.readyPromotedAt) live.readyPromotedAt = readyPromotedAt;
+          if (readyPromoteAttempts !== before.readyPromoteAttempts) {
+            live.readyPromoteAttempts = readyPromoteAttempts;
+          }
           if (draft.errorNote) live.error = setJobError(live.error, draft.errorNote);
         });
         if (!fresh) return;
@@ -167,7 +174,14 @@ export class CiWatcher {
     let coreRemaining: number | null = null;
     if (due.some((j) => !isCiPollUrgent(j))) {
       try {
-        coreRemaining = await readRemaining(resolveJobSpawnCwd(due[0]!));
+        // Read the quota of the account the polls below will use (the first due job's, #286).
+        const first = due[0]!;
+        coreRemaining = await withJobGhIdentity(
+          this.config,
+          first,
+          () => readRemaining(resolveJobSpawnCwd(first)),
+          this.deps.ghIdentity,
+        );
       } catch {
         coreRemaining = null;
       }

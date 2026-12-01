@@ -239,21 +239,24 @@ export async function findExistingPrFallback(
   return null;
 }
 
-export async function restMarkPullReady(
+/**
+ * Mark a draft PR ready for review with `gh pr ready` (GraphQL `markPullRequestReadyForReview`).
+ * The REST `PATCH pulls/N draft=false` that used to live here returns 200 but GitHub ignores the
+ * `draft` field, so the PR silently stayed a draft (#286). Callers must re-read the PR to confirm.
+ */
+export async function ghMarkPullReady(
   cwd: string,
   prNumber: number,
   repoSlug: string | null | undefined,
   gh: RestGh,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  const prefix = repoApiPrefix(resolveRepoSlug(repoSlug, null));
-  const res = await ghWithGithubRetry(
-    cwd,
-    ["api", "-X", "PATCH", `${prefix}/pulls/${prNumber}`, "-f", "draft=false"],
-    gh,
-  );
+  const slug = resolveRepoSlug(repoSlug, null);
+  const args = ["pr", "ready", String(prNumber)];
+  if (slug?.includes("/")) args.push("--repo", slug);
+  const res = await ghWithGithubRetry(cwd, args, gh);
   if (res.code === 0) return { ok: true };
-  const err = (res.stderr || res.stdout).trim() || "REST pull ready failed";
-  if (/already/i.test(err)) return { ok: true };
+  const err = ghApiCombinedOutput(res) || "gh pr ready failed";
+  if (/already .?ready/i.test(err)) return { ok: true };
   return { ok: false, error: err.slice(0, 400) };
 }
 

@@ -128,9 +128,9 @@ import {
   listGhAccounts,
   prepareJobGhConfigDir,
   resolveGhIdentity,
-  restoreGlobalGhAccountIfChanged,
   withGhAccountPromptRule,
 } from "./gh-identity.js";
+import { createGhAccountBackstop, ghAuditEnv } from "./gh-account-audit.js";
 import { ghIdentityDisabled, jobGithubOwnerRepo } from "./job-gh-context.js";
 import { runArenaBuildingStage } from "./arena-building.js";
 
@@ -403,10 +403,10 @@ async function runAgentStage(
           ? withGhAccountPromptRule(opts.prompt)
           : opts.prompt;
         const run = () => runner.run({ ...opts, prompt, model });
-        if (!agentEnv) return await run();
         const ctx = currentJobEnv();
+        if (!agentEnv && !ctx?.agentEnv) return await run();
         return await runWithJobEnv(
-          { ...(ctx ?? {}), env: { ...(ctx?.env ?? {}), ...agentEnv } },
+          { ...(ctx ?? {}), env: { ...(ctx?.env ?? {}), ...(ctx?.agentEnv ?? {}), ...agentEnv } },
           run,
         );
       } finally {
@@ -776,16 +776,24 @@ export async function prepareJobGhIdentity(
   if (!resolved.ok) return { kind: "failed", error: resolved.error };
   const configDir = await prepareJobGhConfigDir(config.dataDir, job.id);
   const startActive = (await listGhAccounts()).active;
+  const audit = await ghAuditEnv(config.dataDir, job.id).catch(() => null);
   await log(
     `[runner] GitHub: using gh account ${resolved.account} for ${ownerRepo} ` +
       `(${resolved.source}${resolved.readOnly ? ", read-only: pushes will fail" : ""}); ` +
       `job gh config isolated at ${configDir}`,
   );
-  const restore = () => restoreGlobalGhAccountIfChanged(startActive, log).then(() => undefined);
+  // Never fight the user's own `gh auth switch`: only undo a global switch this job's agent made,
+  // as recorded by the gh audit shim; otherwise log and leave it (#286).
+  const restore = createGhAccountBackstop({
+    startActive,
+    auditFile: audit?.auditFile ?? null,
+    log,
+  });
   return {
     kind: "ok",
     ctx: {
       env: jobGhEnvOverlay(resolved.token, configDir, resolved.account),
+      ...(audit ? { agentEnv: audit.env } : {}),
       ghAccount: resolved.account,
       afterAgentStage: restore,
     },
@@ -1229,7 +1237,9 @@ async function runJobLoopInner(
       let reviewAgentEnv: Record<string, string> | null = null;
       if (localReview) {
         reviewPrompt = localizeReviewPrompt(reviewPrompt) + priorLocalFeedbackSection(job);
-        reviewAgentEnv = await ghGuardEnv(config.dataDir, jobProcessEnv().PATH).catch(() => null);
+        // Chain the guard in front of the audit shim so review agents stay audited too (#286).
+        const agentPath = currentJobEnv()?.agentEnv?.PATH ?? jobProcessEnv().PATH;
+        reviewAgentEnv = await ghGuardEnv(config.dataDir, agentPath).catch(() => null);
       }
       let interrogateVerified = 0;
       let interrogateCombined: string | null = null;

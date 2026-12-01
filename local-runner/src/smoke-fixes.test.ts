@@ -11,6 +11,15 @@ import { AgentRunner, type AgentDriverRunResult } from "./agent.js";
 import { CiWatcher } from "./ci-watcher.js";
 import { RunnerEngine, useDetachedJobWorkers } from "./engine.js";
 import { countNewPrActivityBy } from "./github.js";
+import { MAX_READY_PROMOTE_ATTEMPTS, syncDraftReadyForJob } from "./draft-pr.js";
+import {
+  createGhAccountBackstop,
+  decideGhAccountReconcile,
+  ghAuditEnv,
+  readGhAuditSince,
+  type GhAuthAuditEvent,
+} from "./gh-account-audit.js";
+import type { GhResult } from "./spawn-cmd.js";
 import type { ResolvedGhIdentity } from "./gh-identity.js";
 import { JobControl } from "./job-control.js";
 import { prepareJobContinue } from "./job-continue.js";
@@ -563,5 +572,309 @@ describe("#286 bug 8: gh calls outside the job loop use the job's account", () =
       ),
     );
     assert.equal(preflightAccount, "radiancelux");
+  });
+});
+
+describe("#286 bug 9: draft→ready actually un-drafts the PR", () => {
+  type Pull = { draft: boolean; head: { sha: string }; state: string };
+  function fakeGh(pull: Pull, opts: { readyMarks?: boolean; readyCode?: number } = {}) {
+    const calls: string[][] = [];
+    const accounts: (string | undefined)[] = [];
+    const gh = async (_cwd: string, args: string[]): Promise<GhResult> => {
+      calls.push(args);
+      accounts.push(jobProcessEnv().PRGENIE_GH_ACCOUNT);
+      if (args[0] === "pr" && args[1] === "ready") {
+        if (opts.readyCode) return { code: opts.readyCode, stdout: "", stderr: "GraphQL: boom" };
+        if (opts.readyMarks !== false) pull.draft = false;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "api" && /pulls\/\d+$/.test(args[1] ?? "")) {
+        return { code: 0, stdout: JSON.stringify(pull), stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
+    };
+    return { gh, calls, accounts };
+  }
+
+  async function approvedJob(id: string): Promise<JobRecord> {
+    const dataDir = await tempDataDir();
+    return makeJob(dataDir, id, "approved", {
+      dryRun: false,
+      repoSlug: "o/r",
+      prNumber: 7,
+      prUrl: "https://github.com/o/r/pull/7",
+      prIsDraft: true,
+      lastVerdict: "APPROVE",
+      approveHeadSha: "abc",
+      readyPromotedAt: null,
+      ciStatus: { status: "success", checkedAt: "", source: "github" },
+    });
+  }
+
+  it("uses gh pr ready (never a REST PATCH) and sets readyPromotedAt only after GitHub says ready", async () => {
+    const job = await approvedJob("ready-1");
+    const pull = { draft: true, head: { sha: "abc" }, state: "open" };
+    const { gh, calls } = fakeGh(pull);
+    const res = await syncDraftReadyForJob(job, "/tmp", { gh, now: () => "T" });
+    assert.ok(calls.some((a) => a.join(" ") === "pr ready 7 --repo o/r"));
+    assert.ok(!calls.some((a) => a.includes("PATCH")), "no REST PATCH");
+    assert.equal(res.job.readyPromotedAt, "T");
+    assert.equal(res.job.prIsDraft, false);
+    assert.equal(res.errorNote, undefined);
+  });
+
+  it("does not record promotion when the PR is still a draft afterwards, and retries (bounded)", async () => {
+    let job = await approvedJob("ready-2");
+    const pull = { draft: true, head: { sha: "abc" }, state: "open" };
+    const { gh, calls } = fakeGh(pull, { readyMarks: false });
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      for (let i = 1; i <= MAX_READY_PROMOTE_ATTEMPTS; i++) {
+        const res = await syncDraftReadyForJob(job, "/tmp", { gh });
+        job = res.job;
+        assert.equal(job.readyPromotedAt, null);
+        assert.equal(job.readyPromoteAttempts, i);
+        assert.match(res.errorNote ?? "", /still a draft/);
+      }
+      const readyCalls = () => calls.filter((a) => a[1] === "ready").length;
+      assert.equal(readyCalls(), MAX_READY_PROMOTE_ATTEMPTS);
+      const after = await syncDraftReadyForJob(job, "/tmp", { gh });
+      assert.equal(readyCalls(), MAX_READY_PROMOTE_ATTEMPTS, "stops retrying at the cap");
+      assert.equal(after.errorNote, undefined);
+    } finally {
+      console.warn = warn;
+    }
+  });
+
+  it("a failing gh pr ready is logged with the attempt count and retried on the next poll", async () => {
+    let job = await approvedJob("ready-3");
+    const pull = { draft: true, head: { sha: "abc" }, state: "open" };
+    const failing = fakeGh(pull, { readyCode: 1 });
+    const warnings: string[] = [];
+    const warn = console.warn;
+    console.warn = (m: string) => warnings.push(m);
+    try {
+      const first = await syncDraftReadyForJob(job, "/tmp", { gh: failing.gh });
+      job = first.job;
+      assert.match(first.errorNote ?? "", /attempt 1\/\d+, will retry.*GraphQL: boom/);
+      assert.ok(warnings.some((w) => w.includes("[draft-pr]")));
+    } finally {
+      console.warn = warn;
+    }
+    const ok = fakeGh(pull);
+    const second = await syncDraftReadyForJob(job, "/tmp", { gh: ok.gh, now: () => "T2" });
+    assert.equal(second.job.readyPromotedAt, "T2");
+  });
+
+  it("the CI watcher's promotion and rate-limit read run as the job's account", async () => {
+    const dataDir = await tempDataDir();
+    const config = notifyTestConfig(dataDir);
+    const job = await makeJob(dataDir, "ready-4", "approved", {
+      dryRun: false,
+      repoSlug: "o/r",
+      prNumber: 7,
+      prUrl: "https://github.com/o/r/pull/7",
+      prIsDraft: true,
+      lastVerdict: "APPROVE",
+      approveHeadSha: "abc",
+      readyPromotedAt: null,
+      ciStatus: { status: "success", checkedAt: "2000-01-01T00:00:00.000Z", source: "github" },
+      worktreePath: "/tmp",
+    });
+    await saveJob(dataDir, job);
+    const pull = { draft: true, head: { sha: "abc" }, state: "open" };
+    const fake = fakeGh(pull);
+    let quotaAccount: string | undefined = "unset";
+    const engine = new RunnerEngine(config, {
+      watchCi: false,
+      notify: false,
+      ownerlessSweep: false,
+    });
+    const resolve = async (): Promise<ResolvedGhIdentity> => ({
+      ok: true,
+      account: "radiancelux",
+      token: "tok-radiancelux",
+      source: "auto",
+      readOnly: false,
+      tried: [],
+    });
+    const watcher = new CiWatcher(config, engine, {
+      ghIdentity: { resolve, ownerRepo: async () => "o/r" },
+      fetchCoreRemaining: async () => {
+        quotaAccount = jobProcessEnv().PRGENIE_GH_ACCOUNT;
+        return 1000;
+      },
+      fetchPrCiStatus: async () =>
+        ({
+          status: "success",
+          summary: "ok",
+          checksUrl: null,
+          mergedAt: null,
+          source: "github",
+        }) as never,
+      syncDraftReadyForJob: (j, cwd) =>
+        syncDraftReadyForJob(j, cwd, { gh: fake.gh, now: () => "T" }),
+      cleanupWorktree: async () => {},
+    });
+    await watcher.tick();
+    assert.equal(quotaAccount, "radiancelux");
+    const readyIdx = fake.calls.findIndex((a) => a[1] === "ready");
+    assert.ok(readyIdx >= 0, "gh pr ready ran");
+    assert.equal(fake.accounts[readyIdx], "radiancelux");
+    const saved = await loadJob(dataDir, job.id);
+    assert.equal(saved?.readyPromotedAt, "T");
+    assert.equal(saved?.prIsDraft, false);
+  });
+});
+
+describe("#286 bug 10: the runner never fights the user's global gh account", () => {
+  const GLOBAL = "/home/u/.config/gh";
+  function status(active: "radiancelux" | "ccc-radiancelux"): string {
+    const line = (acct: string) =>
+      `  ✓ Logged in to github.com account ${acct} (keyring)\n  - Active account: ${acct === active}\n`;
+    return `github.com\n${line("radiancelux")}\n${line("ccc-radiancelux")}`;
+  }
+  function fakeGlobalGh(initial: "radiancelux" | "ccc-radiancelux") {
+    const state = { active: initial, switches: [] as string[] };
+    const runGh = async (args: string[]): Promise<GhResult> => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return { code: 0, stdout: status(state.active), stderr: "" };
+      }
+      if (args[0] === "auth" && args[1] === "switch") {
+        const u = args[args.indexOf("-u") + 1] as "radiancelux" | "ccc-radiancelux";
+        state.switches.push(u);
+        state.active = u;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    };
+    return { state, runGh };
+  }
+  async function auditFileWith(events: GhAuthAuditEvent[]): Promise<string> {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "lr-286-audit-"));
+    const file = path.join(dir, "job.jsonl");
+    await writeFile(file, events.map((e) => JSON.stringify(e) + "\n").join(""));
+    return file;
+  }
+  const ev = (p: Partial<GhAuthAuditEvent>): GhAuthAuditEvent => ({
+    at: "T",
+    sub: "switch",
+    user: "ccc-radiancelux",
+    configDir: null,
+    status: 0,
+    ...p,
+  });
+
+  it("a user switch mid-stage is NOT reverted, only logged, and becomes the new baseline", async () => {
+    const gh = fakeGlobalGh("radiancelux");
+    const lines: string[] = [];
+    const backstop = createGhAccountBackstop({
+      startActive: "radiancelux",
+      auditFile: await auditFileWith([]),
+      log: (l) => void lines.push(l),
+      runGh: gh.runGh,
+      globalDir: GLOBAL,
+    });
+    gh.state.active = "ccc-radiancelux"; // the user runs gh auth switch while the agent works
+    await backstop();
+    assert.deepEqual(gh.state.switches, [], "the runner never switched");
+    assert.equal(gh.state.active, "ccc-radiancelux");
+    assert.match(lines.join("\n"), /changed from radiancelux to ccc-radiancelux; leaving it/);
+    lines.length = 0;
+    await backstop();
+    assert.deepEqual(lines, [], "no repeat warning: the user's choice is the new baseline");
+    assert.deepEqual(gh.state.switches, []);
+  });
+
+  it("a switch inside the job's own gh config is contained: nothing to undo", async () => {
+    const gh = fakeGlobalGh("radiancelux");
+    const lines: string[] = [];
+    const backstop = createGhAccountBackstop({
+      startActive: "radiancelux",
+      auditFile: await auditFileWith([ev({ configDir: "/data/gh-config/job-1" })]),
+      log: (l) => void lines.push(l),
+      runGh: gh.runGh,
+      globalDir: GLOBAL,
+    });
+    await backstop();
+    assert.deepEqual(gh.state.switches, []);
+    assert.equal(gh.state.active, "radiancelux");
+    assert.match(
+      lines.join("\n"),
+      /inside the job's private gh config; the global account was not affected/,
+    );
+  });
+
+  it("undoes a global switch the job's own agent made (audited), right after the stage", async () => {
+    const gh = fakeGlobalGh("radiancelux");
+    const lines: string[] = [];
+    const backstop = createGhAccountBackstop({
+      startActive: "radiancelux",
+      auditFile: await auditFileWith([ev({ configDir: GLOBAL })]),
+      log: (l) => void lines.push(l),
+      runGh: gh.runGh,
+      globalDir: GLOBAL,
+    });
+    gh.state.active = "ccc-radiancelux"; // what the agent's audited switch did
+    await backstop();
+    assert.deepEqual(gh.state.switches, ["radiancelux"]);
+    assert.match(lines.join("\n"), /an agent in this job switched .* restored radiancelux/);
+  });
+
+  it("leaves it alone when it can't tell (agent switched, then someone else switched again)", () => {
+    assert.deepEqual(
+      decideGhAccountReconcile({
+        previous: "radiancelux",
+        current: "other",
+        accounts: ["radiancelux", "ccc-radiancelux", "other"],
+        events: [ev({ user: "ccc-radiancelux" })],
+        globalDir: GLOBAL,
+      }).action,
+      "leave",
+    );
+    assert.equal(
+      decideGhAccountReconcile({
+        previous: "radiancelux",
+        current: "ccc-radiancelux",
+        accounts: ["radiancelux", "ccc-radiancelux"],
+        events: [ev({ status: 1 })],
+        globalDir: GLOBAL,
+      }).action,
+      "leave",
+      "a failed switch is not evidence",
+    );
+  });
+
+  it("the audit shim records gh auth switch with its config dir and runs the real gh", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "lr-286-shim-"));
+    const bin = path.join(dir, "bin");
+    await mkdir(bin);
+    await writeFile(path.join(bin, "gh"), '#!/bin/sh\necho real-gh "$@"\n', { mode: 0o755 });
+    const audit = await ghAuditEnv(
+      path.join(dir, "data"),
+      "job-9",
+      `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+    );
+    assert.ok(audit);
+    const shim = path.join(audit.env.PATH!.split(path.delimiter)[0]!, "gh");
+    const run = (args: string[], extra: Record<string, string>) =>
+      execFileAsync(shim, args, {
+        env: { PATH: process.env.PATH, ...audit.env, ...extra } as NodeJS.ProcessEnv,
+      });
+    const out = await run(["auth", "switch", "-u", "ccc-radiancelux"], {
+      GH_CONFIG_DIR: "/data/gh-config/job-9",
+    });
+    assert.match(out.stdout, /real-gh auth switch -u ccc-radiancelux/);
+    await run(["pr", "view", "1"], {});
+    await run(["auth", "switch", "--user=radiancelux"], {});
+    const { events } = await readGhAuditSince(audit.auditFile, 0);
+    assert.deepEqual(
+      events.map((e) => [e.sub, e.user, e.configDir, e.status]),
+      [
+        ["switch", "ccc-radiancelux", "/data/gh-config/job-9", 0],
+        ["switch", "radiancelux", null, 0],
+      ],
+    );
   });
 });

@@ -369,8 +369,10 @@ export interface JobRecord {
   prIsDraft: boolean | null;
   /** HEAD SHA when runner recorded VERDICT: APPROVE. */
   approveHeadSha: string | null;
-  /** ISO timestamp after successful \`gh pr ready\` (idempotent). */
+  /** ISO timestamp once GitHub reports the PR as no longer draft after `gh pr ready` (idempotent). */
   readyPromotedAt: string | null;
+  /** Failed draft→ready attempts; promotion stops after MAX_READY_PROMOTE_ATTEMPTS (#286). */
+  readyPromoteAttempts?: number;
   linearIssue: string | null;
   /** Primary ticket; `ticketUrls` lists every ticket (primary first) when the job covers several. */
   ticketUrl: string | null;
