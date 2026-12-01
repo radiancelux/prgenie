@@ -6,6 +6,7 @@ import { shouldHideMergedJob } from "./ci.js";
 import { fetchPrMerged, git, isBranchSyncedWithOrigin } from "./github.js";
 import { resolveJobSpawnCwd } from "./job-cwd.js";
 import { syncJobMergedStatus } from "./job-merge.js";
+import { withJobGhIdentity } from "./job-gh-context.js";
 import { setJobError } from "./job-error.js";
 import { patchJob } from "./store.js";
 import type { JobRecord } from "./types.js";
@@ -128,7 +129,16 @@ async function pristineUnpushedFailedWorktree(
   return !onOrigin;
 }
 
+/** {@link tryRemoveJobWorktreeAs} as the job's gh account (#286). */
 export async function tryRemoveJobWorktree(
+  config: RunnerConfig,
+  job: JobRecord,
+  opts: Parameters<typeof tryRemoveJobWorktreeAs>[2],
+): Promise<TryCleanupResult> {
+  return withJobGhIdentity(config, job, () => tryRemoveJobWorktreeAs(config, job, opts));
+}
+
+async function tryRemoveJobWorktreeAs(
   config: RunnerConfig,
   job: JobRecord,
   opts: {
@@ -214,7 +224,20 @@ export async function tryRemoveJobWorktree(
 }
 
 /** Called from CI poll / list hooks — idempotent, never throws. */
+/** {@link maybeCleanupJobWorktreeAs} as the job's gh account (#286): merge sync and fetches. */
 export async function maybeCleanupJobWorktree(
+  config: RunnerConfig,
+  job: JobRecord,
+  nowMs = Date.now(),
+  log?: (msg: string) => void,
+  opts: { skipMergeSync?: boolean } = {},
+): Promise<void> {
+  return withJobGhIdentity(config, job, () =>
+    maybeCleanupJobWorktreeAs(config, job, nowMs, log, opts),
+  );
+}
+
+async function maybeCleanupJobWorktreeAs(
   config: RunnerConfig,
   job: JobRecord,
   nowMs = Date.now(),

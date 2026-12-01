@@ -86,6 +86,7 @@ export interface IssueComment {
   id?: number;
   body: string;
   created_at: string;
+  user?: { login?: string | null } | null;
 }
 
 /** When falling back to timestamps, accept comments slightly before local round start. */
@@ -189,6 +190,7 @@ export interface PullRequestReview {
   id?: number;
   body: string;
   submitted_at: string;
+  user?: { login?: string | null } | null;
 }
 
 function reviewInReviewRound(r: PullRequestReview, scope: VerdictRoundScope): boolean {
@@ -356,4 +358,50 @@ export async function isBranchSyncedWithOrigin(
       "local HEAD diverged from origin (for example after a rebase). A normal git push cannot update the remote without force-push, which the runner does not perform.",
     mismatch: "diverged",
   };
+}
+
+function sameLogin(a: string | null | undefined, b: string): boolean {
+  return typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+/**
+ * New PR comments and reviews after the baselines, by `login` only (#286): CI and other bots
+ * commenting during a local review are not the reviewer posting. A null login (unknown account)
+ * counts every author.
+ */
+export function countNewPrActivityBy(
+  comments: IssueComment[],
+  reviews: PullRequestReview[],
+  login: string | null,
+  afterCommentId: number,
+  afterReviewId: number,
+): number {
+  const mine = (u: { login?: string | null } | null | undefined) =>
+    login == null || sameLogin(u?.login, login);
+  const c = comments.filter(
+    (x) => typeof x.id === "number" && x.id > afterCommentId && mine(x.user),
+  );
+  const r = reviews.filter((x) => typeof x.id === "number" && x.id > afterReviewId && mine(x.user));
+  return c.length + r.length;
+}
+
+export async function fetchNewPrActivityBy(
+  cwd: string,
+  prNumber: number,
+  login: string | null,
+  afterCommentId: number,
+  afterReviewId: number,
+): Promise<number> {
+  const [comments, reviews] = await Promise.all([
+    fetchPrIssueComments(cwd, prNumber),
+    fetchPrReviews(cwd, prNumber),
+  ]);
+  return countNewPrActivityBy(comments, reviews, login, afterCommentId, afterReviewId);
+}
+
+/** Login gh authenticates as in this context (job overlay when set). Null when unknown. */
+export async function ghCurrentLogin(cwd: string): Promise<string | null> {
+  const res = await gh(cwd, ["api", "user", "--jq", ".login"]);
+  const login = res.code === 0 ? res.stdout.trim() : "";
+  return /^[A-Za-z0-9-]+(\[bot\])?$/.test(login) ? login : null;
 }

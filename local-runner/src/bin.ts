@@ -62,6 +62,8 @@ async function cmdServe(): Promise<void> {
 }
 
 async function cmdMcpStdio(): Promise<void> {
+  // Jobs run in detached workers so they outlive a short-lived MCP client (#286).
+  process.env.PRGENIE_RUNNER_ROLE ??= "mcp";
   const config = await loadConfig(process.env, { command: "mcp" });
   const engine = new RunnerEngine(config);
   await engine.init();
@@ -74,6 +76,11 @@ async function cmdMcpStdio(): Promise<void> {
   // Client hung up: drop the CI poll interval so the process exits once in-flight jobs settle
   // instead of lingering as an orphan under npx.
   engine.stopBackground();
+  if (engine.detachedWorkers) {
+    // Detached workers carry on; `prgenie serve` adopts them (#286). Only wait for spawns to claim.
+    await engine.settleSpawns();
+    process.exit(0);
+  }
 }
 
 async function cmdInit(): Promise<void> {

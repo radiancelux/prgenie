@@ -45,6 +45,8 @@ export type PrePushCiGateResult = {
   ok: boolean;
   skipped?: boolean;
   skipReason?: string;
+  /** Set when the gate could not run for environment reasons (missing tool, failed install). */
+  environmentError?: string;
   results: PrePushCiCheckResult[];
   evidenceText: string;
   error?: string;

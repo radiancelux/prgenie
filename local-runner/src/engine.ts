@@ -52,6 +52,7 @@ import {
   runJobStartPreflight,
 } from "./job-preflight.js";
 import { markJobInterrupted } from "./job-interrupted.js";
+import { withRepoGhIdentity } from "./job-gh-context.js";
 import { readMachineBootId, resumeInterruptedJobsOnBoot } from "./reboot-auto-continue.js";
 import { spawnDetachedJobWorker } from "./job-worker-spawn.js";
 import {
@@ -87,12 +88,22 @@ type WorkerProgressSeen = {
   logSize: number;
 };
 
-function useDetachedJobWorkers(): boolean {
-  if (process.env.PRGENIE_RUNNER_INLINE_JOBS === "1") return false;
-  if (process.env.PRGENIE_RUNNER_DETACHED_JOBS === "1") return true;
-  const role = process.env.PRGENIE_RUNNER_ROLE?.trim();
-  return role === "serve";
+/**
+ * `serve` and stdio `mcp` run jobs in detached workers, so a short-lived MCP client that exits
+ * cannot take a job down with it (#286). In-process engines (tests, embedding) stay inline.
+ */
+export function useDetachedJobWorkers(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.PRGENIE_RUNNER_INLINE_JOBS === "1") return false;
+  if (env.PRGENIE_RUNNER_DETACHED_JOBS === "1") return true;
+  const role = env.PRGENIE_RUNNER_ROLE?.trim();
+  return role === "serve" || role === "mcp";
 }
+
+/** How long an active job may sit with no owner before the sweep calls it interrupted. */
+export const OWNERLESS_GRACE_MS = 60_000;
+export const OWNERLESS_SWEEP_INTERVAL_MS = 30_000;
+
+export type OwnerlessSweepResult = { adopted: string[]; interrupted: string[] };
 
 /**
  * Refuse a new job on a branch a failed/stopped/… job still owns (open PR or worktree on disk),
@@ -132,6 +143,11 @@ export class RunnerEngine extends EventEmitter {
   private readonly readBootId: () => Promise<string>;
   /** Durable job notify loop (#277); null when disabled. */
   readonly notifier: NotifyService | null;
+  /** Ownerless-job sweep (#286); serve only by default. */
+  private readonly ownerlessSweep: { intervalMs: number; graceMs: number } | null;
+  private ownerlessTimer: NodeJS.Timeout | null = null;
+  /** Detached worker spawns still waiting for their claim (stdio exit waits for these). */
+  private readonly pendingSpawns = new Set<Promise<unknown>>();
 
   constructor(
     readonly config: RunnerConfig,
@@ -149,6 +165,11 @@ export class RunnerEngine extends EventEmitter {
       readBootId?: () => Promise<string>;
       /** Job notify service options (#277); `false` disables the background loop. */
       notify?: NotifyServiceOptions | false;
+      /**
+       * Periodically adopt detached workers other processes spawned and mark active jobs with no
+       * live worker or owning process `interrupted` (#286). Defaults on for `prgenie serve`.
+       */
+      ownerlessSweep?: { intervalMs?: number; graceMs?: number } | boolean;
     } = {},
   ) {
     super();
@@ -156,6 +177,15 @@ export class RunnerEngine extends EventEmitter {
     this.ciWatcher = new CiWatcher(config, this, opts.ciWatcherDeps);
     this.superviseOptions = opts.workerSupervisor ?? {};
     this.autoContinueOnBoot = opts.autoContinueOnBoot ?? false;
+    const sweep = opts.ownerlessSweep ?? process.env.PRGENIE_RUNNER_ROLE?.trim() === "serve";
+    this.ownerlessSweep = sweep
+      ? {
+          intervalMs:
+            (typeof sweep === "object" ? sweep.intervalMs : undefined) ??
+            OWNERLESS_SWEEP_INTERVAL_MS,
+          graceMs: (typeof sweep === "object" ? sweep.graceMs : undefined) ?? OWNERLESS_GRACE_MS,
+        }
+      : null;
     this.readBootId = opts.readBootId ?? readMachineBootId;
     this.notifier =
       opts.notify === false
@@ -178,6 +208,8 @@ export class RunnerEngine extends EventEmitter {
   stopBackground(): void {
     this.ciWatcher.stop();
     this.notifier?.stop();
+    if (this.ownerlessTimer) clearInterval(this.ownerlessTimer);
+    this.ownerlessTimer = null;
   }
 
   private readonly queueOptions = { isRunning: (id: string) => this.isRunning(id) };
@@ -219,8 +251,57 @@ export class RunnerEngine extends EventEmitter {
     }
     await this.drainQueue();
     if (this.watchCi) this.ciWatcher.start();
+    if (this.ownerlessSweep) {
+      this.ownerlessTimer = setInterval(() => {
+        void this.sweepOwnerlessJobs().catch(() => undefined);
+      }, this.ownerlessSweep.intervalMs);
+      this.ownerlessTimer.unref?.();
+    }
     // Back-fills transitions missed while no runner was up and resumes pending sends (#277).
     void this.notifier?.start();
+  }
+
+  /** True when this engine runs jobs in detached workers. */
+  get detachedWorkers(): boolean {
+    return useDetachedJobWorkers();
+  }
+
+  /** Wait until every detached worker this engine spawned has claimed its job (or failed to). */
+  async settleSpawns(): Promise<void> {
+    await Promise.allSettled([...this.pendingSpawns]);
+  }
+
+  /**
+   * Ownerless-job sweep (#286). For each active job this engine does not run: adopt a live worker
+   * another process spawned (a stdio MCP client that exited), leave jobs an inline engine in a
+   * live process still owns, and mark the rest `interrupted` once they have been quiet for the
+   * grace period, so a job never sits in building/reviewing/fixing with nobody running it.
+   */
+  async sweepOwnerlessJobs(now = Date.now()): Promise<OwnerlessSweepResult> {
+    const graceMs = this.ownerlessSweep?.graceMs ?? OWNERLESS_GRACE_MS;
+    const out: OwnerlessSweepResult = { adopted: [], interrupted: [] };
+    const jobs = await listJobs(this.config.dataDir);
+    for (const job of jobs) {
+      if (!ACTIVE_STAGES.has(job.stage) || job.queueState?.queued) continue;
+      if (this.running.has(job.id)) continue;
+      if (liveWorkerLock(this.config.dataDir, job.id)) {
+        this.scheduleSupervise(job.id);
+        out.adopted.push(job.id);
+        continue;
+      }
+      if (await isJobSettling(this.config.dataDir, job.id)) continue;
+      const updated = Date.parse(job.updatedAt ?? "");
+      if (Number.isFinite(updated) && now - updated < graceMs) continue;
+      const settled = await markJobInterrupted(
+        this.config,
+        job.id,
+        "worker_missing",
+        "no live worker or owning runner process",
+      );
+      if (settled && !ACTIVE_STAGES.has(settled.stage)) out.interrupted.push(job.id);
+    }
+    if (out.adopted.length || out.interrupted.length) this.emitJobsChanged();
+    return out;
   }
 
   /** After a reboot, continue `worker_exit` jobs once per boot (queued when the cap is full). */
@@ -268,7 +349,12 @@ export class RunnerEngine extends EventEmitter {
     }
     await assertNoTerminalBranchOwner(jobs, args.branch, repoSlug, target.repoPath);
     const effectiveDryRun = args.dryRun ?? this.config.dryRun;
-    const preflight = await runJobStartPreflight(target, args, settings, effectiveDryRun);
+    // gh checks run as the account the job will use (#286), not the global active one.
+    const preflight = await withRepoGhIdentity(
+      this.config,
+      !effectiveDryRun && target.repoSlug?.includes("/") ? target.repoSlug : null,
+      () => runJobStartPreflight(target, args, settings, effectiveDryRun),
+    );
     if (preflight.blocking.length) {
       throw new ValidationError(formatJobPreflightErrors(preflight.blocking));
     }
@@ -419,18 +505,32 @@ export class RunnerEngine extends EventEmitter {
   }
 
   private async runOneDetached(jobId: string): Promise<void> {
-    if (!liveWorkerLock(this.config.dataDir, jobId)) {
-      const loaded = await loadJob(this.config.dataDir, jobId);
-      if (!loaded) return;
-      try {
-        const spawned = spawnDetachedJobWorker(this.config, jobId);
-        await waitForWorkerClaim(this.config.dataDir, jobId, spawned.exited);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await markJobInterrupted(this.config, jobId, "worker_missing", msg);
-      }
+    // Registered synchronously (schedule() calls this without awaiting first), so a stdio MCP
+    // client that hangs up right after start_job still waits for the worker to claim (#286).
+    const spawnPhase = this.spawnWorkerIfNeeded(jobId);
+    this.pendingSpawns.add(spawnPhase);
+    let exists: boolean;
+    try {
+      exists = await spawnPhase;
+    } finally {
+      this.pendingSpawns.delete(spawnPhase);
     }
-    await this.superviseWorker(jobId);
+    if (exists) await this.superviseWorker(jobId);
+  }
+
+  /** False when the job record is gone (nothing to supervise). */
+  private async spawnWorkerIfNeeded(jobId: string): Promise<boolean> {
+    if (liveWorkerLock(this.config.dataDir, jobId)) return true;
+    const loaded = await loadJob(this.config.dataDir, jobId);
+    if (!loaded) return false;
+    try {
+      const spawned = spawnDetachedJobWorker(this.config, jobId);
+      await waitForWorkerClaim(this.config.dataDir, jobId, spawned.exited);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await markJobInterrupted(this.config, jobId, "worker_missing", msg);
+    }
+    return true;
   }
 
   private async runOneInline(jobId: string): Promise<void> {
@@ -559,6 +659,9 @@ export class RunnerEngine extends EventEmitter {
     priorMaxRounds: number;
     maxRounds: number;
     reviewRound: number;
+    /** The job's token budget after this continue (null = none), and the one before (#286). */
+    tokenBudget: number | null;
+    priorTokenBudget: number | null;
     worktree: "reused" | "recreated" | "none";
     queued: boolean;
   }> {
@@ -589,6 +692,11 @@ export class RunnerEngine extends EventEmitter {
       priorMaxRounds: lastContinue?.priorMaxRounds ?? result.job.maxRounds,
       maxRounds: result.job.maxRounds,
       reviewRound: result.job.reviewRound,
+      tokenBudget: result.job.tokenBudget ?? null,
+      priorTokenBudget:
+        lastContinue && "priorTokenBudget" in lastContinue
+          ? (lastContinue.priorTokenBudget ?? null)
+          : (result.job.tokenBudget ?? null),
       worktree: result.worktree,
       queued: result.queued,
     };

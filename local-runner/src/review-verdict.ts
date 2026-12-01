@@ -63,13 +63,17 @@ export async function resolveReviewVerdict(opts: {
   outputFormat: "stream-json" | "text";
   mirrorToPr?: (body: string) => Promise<boolean>;
   log?: (line: string) => Promise<void> | void;
+  /** Local review mode (#283): the PR is never consulted, so the log says so (#286). */
+  localReview?: boolean;
 }): Promise<ResolvedReviewVerdict | null> {
   if (opts.githubVerdict) return { verdict: opts.githubVerdict, source: "github" };
   const finalText = reviewerFinalText(opts.reviewOutput, opts.outputFormat);
   const verdict = parseVerdictFromText(finalText);
   if (!verdict) return null;
   await opts.log?.(
-    `[runner] No VERDICT on the PR this round; using the reviewer's local VERDICT: ${verdict}.`,
+    opts.localReview
+      ? `[runner] Local review mode: VERDICT: ${verdict} from the reviewer's final message (not posted to the PR).`
+      : `[runner] No VERDICT on the PR this round; using the reviewer's local VERDICT: ${verdict}.`,
   );
   if (opts.mirrorToPr) {
     const posted = await opts.mirrorToPr(localVerdictCommentBody(finalText)).catch(() => false);

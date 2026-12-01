@@ -17,13 +17,14 @@ import {
   ensureContinueWorktree,
 } from "./worktree.js";
 import { ghRaw, git as defaultGit } from "./github.js";
+import { withJobGhIdentity, type RepoGhIdentityDeps } from "./job-gh-context.js";
 import type { PrInfo } from "./github.js";
 import { fetchRateLimitResets, isGithubRateLimitResult } from "./github-rate-limit.js";
 import { restFindOpenPrForBranchOnce } from "./github-rest.js";
 import { shouldResumePostBuildPr } from "./job-pr-policy.js";
 import { assertContinueMaxRounds, normalizeContinueJobArgs } from "./settings-validation.js";
 import { ValidationError } from "./validation-error.js";
-import { budgetExhausted, jobTokensUsed, suggestRaisedBudget } from "./token-budget.js";
+import { budgetExhausted, jobTokensUsed, suggestBudgetForJob } from "./token-budget.js";
 import type { GhResult } from "./spawn-cmd.js";
 import type { ContinueJobArgs } from "./types.js";
 
@@ -75,6 +76,8 @@ export type ContinueJobDeps = {
     branch: string,
     repoSlug?: string | null,
   ) => Promise<{ pr: PrInfo | null; res: GhResult }>;
+  /** Identity resolution hooks (tests); see {@link withJobGhIdentity}. */
+  ghIdentity?: RepoGhIdentityDeps;
 };
 
 export type PrepareContinueOptions = {
@@ -168,7 +171,10 @@ export async function prepareJobContinue(
       job.stage,
     );
   }
-  await adoptOpenPrForBranchIfNeeded(job, deps);
+  const loaded = job;
+  // PR lookup and worktree fetches run as the job's gh account, not the global one (#286).
+  const asJob = <T>(fn: () => Promise<T>) => withJobGhIdentity(config, loaded, fn, deps.ghIdentity);
+  await asJob(() => adoptOpenPrForBranchIfNeeded(loaded, deps));
   // Budget pause (#280): resume exactly where it paused, once the budget leaves room.
   const budgetResume =
     job.stage === "budget_exceeded" ? (job.budgetPause?.resumeStage ?? "reviewing") : null;
@@ -179,7 +185,7 @@ export async function prepareJobContinue(
   if (budgetResume && budgetExhausted(job)) {
     const used = jobTokensUsed(job);
     throw new ValidationError(
-      `job has used ${used} tokens, at or over its tokenBudget ${job.tokenBudget}; pass tokenBudget above ${used} (suggested ${suggestRaisedBudget(job.tokenBudget ?? 0, used)}) or 0 to remove the budget`,
+      `job has used ${used} tokens, at or over its tokenBudget ${job.tokenBudget}; pass tokenBudget above ${used} (suggested ${suggestBudgetForJob(job)}) or 0 to remove the budget`,
     );
   }
   const resumePostBuildPr = !budgetResume && shouldResumePostBuildPr(job);
@@ -223,13 +229,11 @@ export async function prepareJobContinue(
   let worktree: ContinueJobResult["worktree"] = "none";
   if (!job.dryRun && job.input.repoPath?.trim()) {
     const ensure = deps.ensureWorktree ?? ensureContinueWorktree;
-    const wt = await ensure(
-      job.input.repoPath,
-      job.id,
-      job.input.branch,
-      job.worktreePath,
-      settings,
-      { dataDir: config.dataDir },
+    const repoPath = job.input.repoPath;
+    const wt = await asJob(() =>
+      ensure(repoPath, loaded.id, loaded.input.branch, loaded.worktreePath, settings, {
+        dataDir: config.dataDir,
+      }),
     );
     job.worktreePath = wt.path;
     worktree = wt.reused ? "reused" : "recreated";

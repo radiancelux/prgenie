@@ -4,6 +4,8 @@ import { AgentRunner } from "./agent.js";
 import {
   fetchLatestPrCommentId,
   fetchLatestPrReviewId,
+  fetchNewPrActivityBy,
+  ghCurrentLogin,
   fetchPrVerdictSince,
   findPrForBranch,
   isBranchSyncedWithOrigin,
@@ -129,11 +131,7 @@ import {
   restoreGlobalGhAccountIfChanged,
   withGhAccountPromptRule,
 } from "./gh-identity.js";
-import {
-  isGitHubRemoteUrl,
-  repoOwnerNameFromPrUrl,
-  repoOwnerNameFromRemoteUrl,
-} from "./repo-display.js";
+import { ghIdentityDisabled, jobGithubOwnerRepo } from "./job-gh-context.js";
 import { runArenaBuildingStage } from "./arena-building.js";
 
 export type JobCallbacks = {
@@ -478,6 +476,13 @@ async function runPrePushGateOrFail(
   });
   job.statusDetail = null;
   await persistJob(config, job, control);
+  if (gate.environmentError) {
+    await runnerLog(
+      callbacks,
+      job,
+      `[runner] warning: pre-push CI could not run here (${gate.environmentError}); pushing anyway, GitHub CI still gates the PR.`,
+    );
+  }
   if (gate.skipped) return true;
   if (!gate.ok) {
     job.error = gate.error ?? "pre-push CI failed";
@@ -744,25 +749,12 @@ function challengerBriefForJob(job: JobRecord): string {
   return isDocsJob(job) ? DOCS_INTERROGATE_CHALLENGER_SECTION : CODE_INTERROGATE_CHALLENGER_SECTION;
 }
 
+export { jobGithubOwnerRepo };
+
 export type JobGhIdentitySetup =
   | { kind: "none"; reason?: string }
   | { kind: "ok"; ctx: JobEnvContext; finish: () => Promise<void> }
   | { kind: "failed"; error: string };
-
-/** GitHub `owner/repo` for a job, from its clone URL, slug, PR URL, or the checkout's origin. */
-export async function jobGithubOwnerRepo(job: JobRecord): Promise<string | null> {
-  const remote = job.input.remote?.trim();
-  if (remote) return isGitHubRemoteUrl(remote) ? repoOwnerNameFromRemoteUrl(remote) : null;
-  const repoPath = job.input.repoPath?.trim();
-  if (repoPath) {
-    const origin = await defaultGit(repoPath, ["remote", "get-url", "origin"]);
-    const url = origin.code === 0 ? origin.stdout.trim() : "";
-    if (url) return isGitHubRemoteUrl(url) ? repoOwnerNameFromRemoteUrl(url) : null;
-  }
-  const slug = job.repoSlug?.trim();
-  if (slug?.includes("/")) return slug;
-  return repoOwnerNameFromPrUrl(job.prUrl);
-}
 
 /**
  * Resolve the gh account for this job's repo and build its isolated env (#274). Dry runs and
@@ -774,7 +766,7 @@ export async function prepareJobGhIdentity(
   log: (line: string) => Promise<void> = async () => undefined,
 ): Promise<JobGhIdentitySetup> {
   if (job.dryRun) return { kind: "none", reason: "dry run" };
-  if (/^(0|off|false)$/i.test(process.env.PRGENIE_RUNNER_GH_IDENTITY?.trim() ?? "")) {
+  if (ghIdentityDisabled()) {
     return { kind: "none", reason: "PRGENIE_RUNNER_GH_IDENTITY=off" };
   }
   const ownerRepo = await jobGithubOwnerRepo(job);
@@ -1177,7 +1169,12 @@ async function runJobLoopInner(
 
     if (!(await ensurePushedBeforeReview(config, job, wt, control, callbacks))) return;
 
+    // The stage that ran right before the first budget check (#286): a continue_job fix pass at
+    // round 0 is a fix, not a build.
+    let lastStageRan: JobBudgetPause["after"] =
+      job.stage === "building" || job.reviewRound === 0 ? "building" : "fixing";
     if (job.stage === "fixing" && job.prUrl) {
+      lastStageRan = "fixing";
       const ok = await runFixStage(
         runner,
         config,
@@ -1193,8 +1190,6 @@ async function runJobLoopInner(
       if (!ok) return;
     }
 
-    let lastStageRan: JobBudgetPause["after"] =
-      job.stage === "building" || job.reviewRound === 0 ? "building" : "fixing";
     while (job.reviewRound <= job.maxRounds) {
       if (await checkStop()) return;
       if (await pauseIfOverBudget(config, job, control, lastStageRan, "reviewing", callbacks)) {
@@ -1298,6 +1293,7 @@ async function runJobLoopInner(
           mirrorToPr:
             interrogate || localReview ? undefined : (body) => postPrComment(wt, prNumber, body),
           log: (line) => runnerLog(callbacks, job, line),
+          localReview,
         });
         verdict = resolved?.verdict ?? null;
 
@@ -1423,12 +1419,21 @@ async function runJobLoopInner(
       }
       let postedToPr = false;
       if (localReview && !job.dryRun && job.prNumber != null) {
-        // Guard: the reviewer was told not to write to GitHub; record it if it did anyway.
-        const [c, r] = await Promise.all([
-          fetchLatestPrCommentId(wt, job.prNumber).catch(() => 0),
-          fetchLatestPrReviewId(wt, job.prNumber).catch(() => 0),
-        ]);
-        postedToPr = c > (reviewBaselineCommentId ?? c) || r > (reviewBaselineReviewId ?? r);
+        // Guard: the reviewer was told not to write to GitHub; record it if it did anyway. Only
+        // the job's own account counts (#286): CI and other bots may comment meanwhile.
+        const ctxAccount = currentJobEnv()?.ghAccount;
+        const login =
+          ctxAccount && /^[A-Za-z0-9-]+$/.test(ctxAccount)
+            ? ctxAccount
+            : await ghCurrentLogin(wt).catch(() => null);
+        const added = await fetchNewPrActivityBy(
+          wt,
+          job.prNumber,
+          login,
+          reviewBaselineCommentId ?? Number.MAX_SAFE_INTEGER,
+          reviewBaselineReviewId ?? Number.MAX_SAFE_INTEGER,
+        ).catch(() => 0);
+        postedToPr = added > 0;
         if (postedToPr) {
           await runnerLog(
             callbacks,

@@ -140,10 +140,60 @@ export function budgetExhausted(job: JobRecord): boolean {
   return budget > 0 && jobTokensUsed(job) >= budget;
 }
 
-/** Suggested raise: the larger of budget/used, plus half the budget (at least TOKEN_BUDGET_MIN). */
-export function suggestRaisedBudget(budget: number, used: number): number {
-  const headroom = Math.max(Math.ceil(budget * 0.5), TOKEN_BUDGET_MIN);
-  return Math.max(budget, used) + headroom;
+/**
+ * Suggested raise (#286): enough room for one more unit of work, not a token sliver.
+ * `max(budget, used) + headroom`, where headroom is the larger of the last review round's cost
+ * (review + fix) and the average cost of the stages that ran, never below
+ * {@link TOKEN_BUDGET_MIN} or a quarter of what the job has used. Capped at TOKEN_BUDGET_MAX.
+ */
+export function suggestRaisedBudget(
+  budget: number,
+  used: number,
+  costs: { lastRound?: number | null; avgStage?: number | null } = {},
+): number {
+  const headroom = Math.max(
+    costs.lastRound ?? 0,
+    costs.avgStage ?? 0,
+    Math.ceil(used * 0.25),
+    TOKEN_BUDGET_MIN,
+  );
+  return Math.min(TOKEN_BUDGET_MAX, Math.max(budget, used) + Math.ceil(headroom));
+}
+
+/** Last round's total and the average stage cost, for {@link suggestRaisedBudget}. */
+export function budgetCostsFor(job: JobRecord): {
+  lastRound: number | null;
+  avgStage: number | null;
+} {
+  let lastRound: number | null = null;
+  const rounds = job.roundTokens ?? {};
+  const keys = Object.keys(rounds)
+    .map(Number)
+    .filter((n) => Number.isFinite(n))
+    .sort((a, b) => a - b);
+  const last = keys.at(-1);
+  if (last !== undefined) {
+    const t = roundTokensFor(job, last);
+    lastRound = t?.total?.total ?? null;
+  }
+  const stages = job.tokensByStage
+    ? [job.tokensByStage.build, job.tokensByStage.review, job.tokensByStage.fix]
+        .map((x) => x?.total ?? 0)
+        .filter((n) => n > 0)
+    : [];
+  const avgStage = stages.length
+    ? Math.ceil(stages.reduce((a, b) => a + b, 0) / stages.length)
+    : null;
+  return { lastRound, avgStage };
+}
+
+/** The suggested `tokenBudget` for a paused (or refused) job. */
+export function suggestBudgetForJob(
+  job: JobRecord,
+  budget = job.tokenBudget ?? 0,
+  used = jobTokensUsed(job),
+): number {
+  return suggestRaisedBudget(budget, used, budgetCostsFor(job));
 }
 
 export type BudgetContinueCall = {
@@ -169,7 +219,7 @@ export function buildBudgetInfo(job: JobRecord): BudgetInfo {
   const pause = job.budgetPause;
   const budget = pause?.budget ?? job.tokenBudget ?? 0;
   const used = pause?.used ?? jobTokensUsed(job);
-  const suggestedBudget = suggestRaisedBudget(budget, used);
+  const suggestedBudget = suggestBudgetForJob(job, budget, used);
   return {
     budget,
     used,
