@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.11 — 2026-12-01
+
+- Runner: each job runs as the gh account that can access its repo. You can pick one with `githubAccounts` in settings; otherwise the runner uses an env token or tries your logged-in accounts. Job processes use their own token and gh config, so parallel jobs and your own terminal don't share an account (#276).
+- Runner: the dashboard and setup pages show the PR Genie lamp logo, with a matching browser-tab favicon (#275).
+- Runner: jobs can notify you. A per-job `notify` webhook or a runner-wide one (Setup → Webhook notify) gets signed events for attention and finish states, with email as a fallback. Hitting the round cap becomes a checkpoint that explains what happened and gives the exact `continue_job` call, with optional reminders or auto-continue (#278).
+- Runner: review and fix work against the PR's actual base branch (for example `develop`), not always `main`, so diffs and changed-file lists only show the PR's own changes (#281).
+- Runner: an optional `tokenBudget` per job or runner-wide pauses a job at `budget_exceeded` when it runs out, instead of stopping it mid-stage. You get a suggested new budget and continue with `continue_job { tokenBudget }`. Token use is reported per stage and per round, and an optional scoped review keeps reviewers on the PR's own changes and files out-of-scope findings as follow-ups (#282).
+- Runner: `reviewOutput: "local"` keeps reviews off GitHub. The verdict and feedback stay in the runner (dashboard: "Local review"), the fixer gets them directly, and a guard stops the review agent from posting to the PR (#284).
+- Runner: fixes from a live smoke test (#287):
+  - Draft PRs are actually marked ready for review after approval and green CI. Before, the runner recorded it but GitHub left the PR as a draft.
+  - The runner no longer switches your global gh account back when you change it during a job. It only undoes a switch made by the job's own agent.
+  - Jobs started over the stdio MCP keep running after the client exits, and jobs left without a live worker are marked `interrupted`.
+  - A fresh worktree installs dependencies before the pre-push checks, and a missing tool counts as an environment problem, not a CI failure.
+  - Work outside the job loop that touches a job's repo (CI polling, archive, cleanup, continue, preflight) also uses the job's gh account.
+  - `continue_job` reports the new and previous `tokenBudget`.
+- Runner: when the pre-push format check fails, the runner commits the formatting fix as its own commit and re-checks, instead of failing the job. CI status is tracked per commit, so a push shows "pending" for the new commit and is checked within about a minute. Background processes an agent leaves behind (for example language servers) are stopped when its stage ends (#291).
+- Runner: in local review mode the fix and other agent stages no longer write to the PR either. Only commits are pushed, plus opening or adopting the draft PR and marking it ready (#295).
+
 ## 0.1.10 — 2026-11-26
 
 - Extension and site: new lamp logo for the header, favicons, Open Graph image, and Cursor extension icon (#268).
