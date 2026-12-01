@@ -21,7 +21,7 @@ import {
   parseWatchdogPolicy,
 } from "./runner-policy.js";
 import { normalizeStageModels } from "./job-models.js";
-import type { CheckpointPolicy, FollowUpTarget } from "./types.js";
+import type { CheckpointPolicy, FollowUpTarget, ReviewOutput } from "./types.js";
 import { TOKEN_BUDGET_MAX, TOKEN_BUDGET_MIN } from "./token-budget.js";
 import {
   DEFAULT_CHECKPOINT_POLICY,
@@ -133,6 +133,11 @@ export type RunnerSettings = {
   tokenBudget: number | null;
   /** Scoped review mode default (#280); off by default. */
   scopedReview: ScopedReviewSettings;
+  /**
+   * Default review output: `pr` posts the review on the PR (default); `local` keeps review
+   * feedback in runner state and hands it to the fixer directly, never writing to GitHub.
+   */
+  reviewOutput: ReviewOutput;
 };
 
 export type ScopedReviewSettings = {
@@ -263,6 +268,7 @@ const DEFAULT: RunnerSettings = {
   checkpointPolicy: { ...DEFAULT_CHECKPOINT_POLICY },
   tokenBudget: null,
   scopedReview: { ...DEFAULT_SCOPED_REVIEW },
+  reviewOutput: "pr",
 };
 
 function parseNotifyEvents(raw: Partial<NotifyEventSettings> | undefined): NotifyEventSettings {
@@ -409,6 +415,7 @@ function parseSettings(raw: Partial<RunnerSettings>): RunnerSettings {
     checkpointPolicy: parseCheckpointPolicy(raw.checkpointPolicy),
     tokenBudget: parseTokenBudget(raw.tokenBudget),
     scopedReview: parseScopedReviewSettings(raw.scopedReview),
+    reviewOutput: raw.reviewOutput === "local" ? "local" : "pr",
   };
 }
 
@@ -494,6 +501,8 @@ export type SettingsPatch = {
   tokenBudget?: number | null;
   /** Merged over the current scoped review settings (#280). */
   scopedReview?: Partial<ScopedReviewSettings>;
+  /** Default review output (`pr` | `local`). */
+  reviewOutput?: ReviewOutput;
 };
 
 export class SettingsConflictError extends Error {
@@ -605,6 +614,10 @@ export async function saveSettings(dataDir: string, patch: SettingsPatch): Promi
     tokenBudget:
       patch.tokenBudget !== undefined ? parseTokenBudget(patch.tokenBudget) : current.tokenBudget,
     scopedReview: { ...current.scopedReview, ...(patch.scopedReview ?? {}) },
+    reviewOutput:
+      patch.reviewOutput === "local" || patch.reviewOutput === "pr"
+        ? patch.reviewOutput
+        : current.reviewOutput,
   });
   await atomicWriteJson(runnerSettingsFile(dataDir), next);
   return next;

@@ -186,7 +186,7 @@ export async function fileFollowUps(
   job: JobRecord,
   round: number,
   items: ScopedFindings["followUps"],
-  target: FollowUpTarget,
+  target: FollowUpTarget | "local",
   scopedApprove: boolean,
   deps: FollowUpDeps,
 ): Promise<JobFollowUp[]> {
@@ -213,6 +213,13 @@ export async function fileFollowUps(
     recorded.push(entry);
   }
   job.followUps = [...(job.followUps ?? []), ...recorded];
+  if (target === "local") {
+    // Local review mode: nothing goes to GitHub; follow-ups live on the job and in notify.
+    if (recorded.length) {
+      await deps.log(`[runner] Scoped review: ${recorded.length} follow-up(s) kept local.`);
+    }
+    return recorded;
+  }
   if (recorded.length || scopedApprove) {
     const posted = await deps
       .postComment(followUpCommentBody(recorded, round, scopedApprove))

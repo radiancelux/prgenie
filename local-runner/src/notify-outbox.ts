@@ -10,6 +10,7 @@
  * after a crash mid-send.
  */
 import { buildBudgetInfo, fmtTokenCount, notifyTokens } from "./token-budget.js";
+import { notifyLocalReview } from "./local-review.js";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, unlink } from "node:fs/promises";
 import os from "node:os";
@@ -264,6 +265,7 @@ export function buildJobNotifyPayload(
       : undefined;
   const budget = info.event === "budget_exceeded" ? buildBudgetInfo(job) : undefined;
   const tokens = job.tokenUsage || job.tokenBudget ? notifyTokens(job) : undefined;
+  const localReview = job.roundHistory ? notifyLocalReview(job) : null;
   let tail = info.reason;
   if (budget) {
     tail = `${info.reason}. Continue with continue_job ${JSON.stringify(budget.continue.args)}.`;
@@ -301,6 +303,7 @@ export function buildJobNotifyPayload(
     ...(checkpoint ? { checkpoint } : {}),
     ...(budget ? { budget } : {}),
     ...(tokens ? { tokens } : {}),
+    ...(localReview ? { localReview } : {}),
   };
 }
 

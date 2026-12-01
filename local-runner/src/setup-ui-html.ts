@@ -197,6 +197,10 @@ export function setupUiHtml(
     </label>
     <p class="meta">Scoped review: the reviewer separates blocking in-scope findings from follow-ups outside the PR's scope. Follow-ups are filed instead of blocking, so a small fix can converge.</p>
     <label class="toggle-row"><input type="checkbox" id="scopedReviewEnabled" /> Scoped review by default</label>
+    <label class="block min-w-0">Review output
+      <select id="reviewOutput"><option value="pr">PR comment (default)</option><option value="local">Local only (never write to GitHub)</option></select>
+    </label>
+    <p class="meta">Local only: the verdict and feedback stay in the runner (dashboard, notify payloads) and go straight to the fixer; review, interrogate review and scoped follow-ups post nothing to the PR, and follow-ups are kept local even when set to GitHub issues.</p>
     <label class="block min-w-0">File follow-ups as
       <select id="followUpTarget"><option value="comment">PR comment only</option><option value="issue">GitHub issue each (plus a PR comment)</option></select>
     </label>
@@ -576,6 +580,7 @@ export function setupUiHtml(
         webhook: webhookPatchFromForm(),
         checkpointPolicy: checkpointFromForm(),
         tokenBudget: Math.trunc(Number(document.getElementById("tokenBudget").value)) || null,
+        reviewOutput: document.getElementById("reviewOutput").value === "local" ? "local" : "pr",
         scopedReview: {
           enabled: document.getElementById("scopedReviewEnabled").checked,
           followUpTarget: document.getElementById("followUpTarget").value === "issue" ? "issue" : "comment",
@@ -675,6 +680,7 @@ export function setupUiHtml(
       const sr = (loaded && loaded.scopedReview) || {};
       document.getElementById("scopedReviewEnabled").checked = Boolean(sr.enabled);
       document.getElementById("followUpTarget").value = sr.followUpTarget === "issue" ? "issue" : "comment";
+      document.getElementById("reviewOutput").value = loaded && loaded.reviewOutput === "local" ? "local" : "pr";
     }
 
     function webhookPatchFromForm() {

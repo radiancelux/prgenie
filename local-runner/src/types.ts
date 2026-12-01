@@ -33,6 +33,9 @@ export type JobNotifyEvent =
   | "stopped"
   | "interrupted";
 
+/** Where review output goes: `pr` comments (default) or `local` runner state only. */
+export type ReviewOutput = "pr" | "local";
+
 /** Where scoped review files out-of-scope findings (#280). */
 export type FollowUpTarget = "issue" | "comment";
 
@@ -66,7 +69,8 @@ export type JobFollowUp = {
   round: number;
   title: string;
   detail?: string;
-  filedAs: FollowUpTarget;
+  /** `local`: local review mode kept it in runner state only. */
+  filedAs: FollowUpTarget | "local";
   /** GitHub issue URL when filedAs is issue and creation worked. */
   url?: string | null;
   error?: string;
@@ -113,6 +117,10 @@ export type JobRoundSummary = {
   followUps?: string[];
   /** Scoped review turned a CHANGES with only out-of-scope findings into APPROVE (#280). */
   scopedApprove?: boolean;
+  /** Local review mode: the reviewer's full feedback (redacted, capped); never posted to the PR. */
+  feedback?: string;
+  /** Local review mode: new PR comments/reviews appeared during this review stage anyway. */
+  postedToPr?: boolean;
 };
 
 /** What happens at the round cap (#277): `wait` for a PM/owner, or `auto` continue. */
@@ -199,6 +207,8 @@ export interface JobInput {
   scopedReview?: boolean;
   /** Where scoped review files out-of-scope findings (#280); default from runner settings. */
   followUpTarget?: FollowUpTarget;
+  /** `local`: review never writes to GitHub (feedback stays in runner state). Default from settings. */
+  reviewOutput?: ReviewOutput;
 }
 
 export interface TokenUsage {
@@ -312,6 +322,7 @@ export type JobEffectiveSnapshot = {
   /** Snapshotted at job creation (#280). */
   scopedReview?: boolean;
   followUpTarget?: FollowUpTarget;
+  reviewOutput?: ReviewOutput;
 };
 
 export interface JobRecord {
@@ -469,6 +480,8 @@ export interface StartJobArgs {
   followUpTarget?: FollowUpTarget;
   /** See {@link JobInput.base} (#279). */
   base?: string;
+  /** See {@link JobInput.reviewOutput}. */
+  reviewOutput?: ReviewOutput;
 }
 
 export type JobEvent =

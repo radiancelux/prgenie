@@ -177,6 +177,9 @@ export async function recordReviewRound(
     findings?: string[];
     followUps?: string[];
     scopedApprove?: boolean;
+    /** Local review mode: full feedback kept in runner state. */
+    feedback?: string;
+    postedToPr?: boolean;
   },
 ): Promise<JobRoundSummary> {
   const history = job.roundHistory ?? [];
@@ -206,6 +209,8 @@ export async function recordReviewRound(
       ? { followUps: opts.followUps.slice(0, FINDINGS_PER_ROUND_MAX) }
       : {}),
     ...(opts.scopedApprove ? { scopedApprove: true } : {}),
+    ...(opts.feedback ? { feedback: opts.feedback } : {}),
+    ...(opts.postedToPr ? { postedToPr: true } : {}),
   };
   const tokens = roundTokensFor(job, entry.round);
   if (tokens) entry.tokens = tokens;
