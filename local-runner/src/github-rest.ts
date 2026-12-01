@@ -271,6 +271,36 @@ export async function restPostIssueComment(
   return res.code === 0;
 }
 
+/** Open a GitHub issue (#280 scoped-review follow-ups). Returns its URL, or an error line. */
+export async function restCreateIssue(
+  cwd: string,
+  issue: { title: string; body: string },
+  repoSlug: string | null | undefined,
+  gh: RestGh,
+): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+  const prefix = repoApiPrefix(resolveRepoSlug(repoSlug, null));
+  const res = await ghWithGithubRetry(
+    cwd,
+    [
+      "api",
+      "-X",
+      "POST",
+      `${prefix}/issues`,
+      "-f",
+      `title=${issue.title}`,
+      "-f",
+      `body=${issue.body}`,
+      "--jq",
+      ".html_url",
+    ],
+    gh,
+  );
+  const url = res.stdout.trim();
+  if (res.code === 0 && /^https?:\/\//.test(url)) return { ok: true, url };
+  const err = (res.stderr || res.stdout || `gh exited ${res.code}`).split("\n")[0].trim();
+  return { ok: false, error: err.slice(0, 200) };
+}
+
 export type CheckRunRow = {
   name?: string;
   status?: string;

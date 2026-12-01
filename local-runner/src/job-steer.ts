@@ -7,6 +7,7 @@ export const STEER_PENDING_STAGES = new Set<JobStage>([
   "stuck",
   "interrupted",
   "changes_remaining",
+  "budget_exceeded",
   "stopped",
 ]);
 

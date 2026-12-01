@@ -19,6 +19,7 @@ export const ARCHIVABLE_STAGES: ReadonlySet<JobStage> = new Set<JobStage>([
   "stopped",
   "approved",
   "changes_remaining",
+  "budget_exceeded",
 ]);
 
 export function clearFailedStages(includeStuckStopped: boolean): ReadonlySet<JobStage> {

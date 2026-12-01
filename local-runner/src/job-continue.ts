@@ -23,12 +23,14 @@ import { restFindOpenPrForBranchOnce } from "./github-rest.js";
 import { shouldResumePostBuildPr } from "./job-pr-policy.js";
 import { assertContinueMaxRounds, normalizeContinueJobArgs } from "./settings-validation.js";
 import { ValidationError } from "./validation-error.js";
+import { budgetExhausted, jobTokensUsed, suggestRaisedBudget } from "./token-budget.js";
 import type { GhResult } from "./spawn-cmd.js";
 import type { ContinueJobArgs } from "./types.js";
 
 export const CONTINUE_TERMINAL_STAGES = new Set([
   "approved",
   "changes_remaining",
+  "budget_exceeded",
   "stuck",
   "stopped",
   "failed",
@@ -167,9 +169,22 @@ export async function prepareJobContinue(
     );
   }
   await adoptOpenPrForBranchIfNeeded(job, deps);
-  const resumePostBuildPr = shouldResumePostBuildPr(job);
+  // Budget pause (#280): resume exactly where it paused, once the budget leaves room.
+  const budgetResume =
+    job.stage === "budget_exceeded" ? (job.budgetPause?.resumeStage ?? "reviewing") : null;
+  const priorTokenBudget = job.tokenBudget ?? null;
+  if (args.tokenBudget !== undefined) {
+    job.tokenBudget = args.tokenBudget > 0 ? args.tokenBudget : null;
+  }
+  if (budgetResume && budgetExhausted(job)) {
+    const used = jobTokensUsed(job);
+    throw new ValidationError(
+      `job has used ${used} tokens, at or over its tokenBudget ${job.tokenBudget}; pass tokenBudget above ${used} (suggested ${suggestRaisedBudget(job.tokenBudget ?? 0, used)}) or 0 to remove the budget`,
+    );
+  }
+  const resumePostBuildPr = !budgetResume && shouldResumePostBuildPr(job);
   // No PR yet: resume by re-running the build stage (same branch/worktree, then open PR when ready).
-  const resumeBuild = !job.prUrl?.trim() && !resumePostBuildPr;
+  const resumeBuild = !budgetResume && !job.prUrl?.trim() && !resumePostBuildPr;
 
   const settings = await loadSettings(config.dataDir);
   const queueOpts: QueueOptions = { isRunning: deps.isRunning };
@@ -189,8 +204,15 @@ export async function prepareJobContinue(
   const instructions = mergeContinuePrompt(args.prompt, fromFile);
 
   // A build resume has not spent any review rounds yet, so it adds none unless asked.
-  const extraRounds = args.extraRounds ?? (resumeBuild || resumePostBuildPr ? 0 : 1);
-  if (extraRounds === 0 && !resumeBuild && !resumePostBuildPr && job.reviewRound >= job.maxRounds) {
+  const extraRounds =
+    args.extraRounds ?? (resumeBuild || resumePostBuildPr || budgetResume ? 0 : 1);
+  if (
+    extraRounds === 0 &&
+    !resumeBuild &&
+    !resumePostBuildPr &&
+    budgetResume !== "fixing" &&
+    job.reviewRound >= job.maxRounds
+  ) {
     throw new ValidationError(
       `extraRounds 0 leaves maxRounds at ${job.maxRounds}, but reviewRound is already ${job.reviewRound}; pass extraRounds >= 1 to raise the cap`,
     );
@@ -248,6 +270,10 @@ export async function prepareJobContinue(
       : resumePostBuildPr
         ? { resumedStage: "post_build_pr" as const }
         : {}),
+    ...(budgetResume ? { resumedFromBudget: budgetResume } : {}),
+    ...(args.tokenBudget !== undefined
+      ? { priorTokenBudget, newTokenBudget: job.tokenBudget ?? null }
+      : {}),
   };
   if (!job.continueHistory) job.continueHistory = [];
   job.continueHistory.push(history);
@@ -272,7 +298,8 @@ export async function prepareJobContinue(
 
   job.stopRequested = false;
   job.error = null;
-  job.stage = resumeBuild || resumePostBuildPr ? "building" : "fixing";
+  job.stage = budgetResume ?? (resumeBuild || resumePostBuildPr ? "building" : "fixing");
+  job.budgetPause = null;
   if (resumeBuild || resumePostBuildPr) job.reviewRound = 0;
   if (resumePostBuildPr) job.postBuildPendingPr = true;
   if (job.queueState?.queued) job.queueState = undefined;

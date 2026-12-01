@@ -26,6 +26,7 @@ import type {
 } from "./settings.js";
 import { listBuiltInDriverIds } from "./drivers/built-in.js";
 import { ValidationError } from "./validation-error.js";
+import { TOKEN_BUDGET_MAX, TOKEN_BUDGET_MIN } from "./token-budget.js";
 import {
   validateCheckpointPolicy,
   validateJobNotify,
@@ -144,6 +145,39 @@ export function validateArenaCandidateModels(
   return trimmed.length ? trimmed : undefined;
 }
 
+/**
+ * Token budget (#280): a whole number of tokens in [TOKEN_BUDGET_MIN, TOKEN_BUDGET_MAX], or 0 /
+ * null for none. Returns undefined when absent.
+ */
+export function validateTokenBudget(n: unknown, key = "tokenBudget"): number | null | undefined {
+  if (n === undefined) return undefined;
+  if (n === null || n === 0) return null;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+    throw new ValidationError(`${key} must be a whole number of tokens (0 or null for none)`);
+  }
+  if (n < TOKEN_BUDGET_MIN || n > TOKEN_BUDGET_MAX) {
+    throw new ValidationError(
+      `${key} must be between ${TOKEN_BUDGET_MIN} and ${TOKEN_BUDGET_MAX} (0 or null for none)`,
+    );
+  }
+  return n;
+}
+
+const FOLLOW_UP_TARGETS = ["issue", "comment"] as const;
+
+export function validateScopedReviewPatch(raw: unknown): Partial<{
+  enabled: boolean;
+  followUpTarget: "issue" | "comment";
+}> {
+  if (!isPlainObject(raw)) throw new ValidationError("scopedReview must be an object");
+  const out: Partial<{ enabled: boolean; followUpTarget: "issue" | "comment" }> = {};
+  const enabled = optionalBoolean(raw, "enabled");
+  if (enabled !== undefined) out.enabled = enabled;
+  const target = optionalEnum(raw, "followUpTarget", FOLLOW_UP_TARGETS);
+  if (target) out.followUpTarget = target;
+  return out;
+}
+
 export function validateExtraRounds(n: unknown): number {
   if (n === undefined || n === null) return 1;
   // 0 retries within the existing maxRounds budget (prepareJobContinue enforces remaining rounds).
@@ -179,7 +213,10 @@ export function normalizeContinueJobArgs(raw: Record<string, unknown>): Continue
     }
   }
 
-  return { id, prompt, promptFile, extraRounds, model };
+  const tokenBudget = validateTokenBudget(raw.tokenBudget);
+  const args: ContinueJobArgs = { id, prompt, promptFile, extraRounds, model };
+  if (tokenBudget !== undefined) args.tokenBudget = tokenBudget ?? 0;
+  return args;
 }
 
 export function assertContinueMaxRounds(jobMaxRounds: number, extraRounds: number): void {
@@ -262,6 +299,10 @@ export function normalizeStartJobArgs(
       ? undefined
       : validateCheckpointPolicy(raw.checkpointPolicy);
 
+  const tokenBudget = validateTokenBudget(raw.tokenBudget);
+  const scopedReview = optionalBoolean(raw, "scopedReview");
+  const followUpTarget = optionalEnum(raw, "followUpTarget", FOLLOW_UP_TARGETS);
+
   const driverForValidation = driver ?? "cursor-agent";
   let stageModels: StartJobArgs["stageModels"];
   if (raw.stageModels !== undefined && raw.stageModels !== null) {
@@ -321,6 +362,9 @@ export function normalizeStartJobArgs(
   if (checkpointPolicy && Object.keys(checkpointPolicy).length) {
     args.checkpointPolicy = checkpointPolicy;
   }
+  if (tokenBudget !== undefined) args.tokenBudget = tokenBudget;
+  if (scopedReview !== undefined) args.scopedReview = scopedReview;
+  if (followUpTarget) args.followUpTarget = followUpTarget;
   if (expectPr === false) args.expectPr = false;
   else if (expectPr === true) args.expectPr = true;
   if (interrogateReview === true) args.interrogateReview = true;
@@ -575,6 +619,12 @@ export function parseSettingsPatch(payload: Record<string, unknown>): SettingsPa
   }
   if (payload.webhook !== undefined && payload.webhook !== null) {
     patch.webhook = validateWebhookPatch(payload.webhook);
+  }
+  if (payload.tokenBudget !== undefined) {
+    patch.tokenBudget = validateTokenBudget(payload.tokenBudget) ?? null;
+  }
+  if (payload.scopedReview !== undefined && payload.scopedReview !== null) {
+    patch.scopedReview = validateScopedReviewPatch(payload.scopedReview);
   }
   return patch;
 }

@@ -14,7 +14,7 @@ export const RUNNER_MCP_TOOLS = [
   {
     name: "start_job",
     description:
-      "Start a local CLI runner job (implement → PR → review → fix loop). Pass notify to get a webhook POST when the job needs attention or finishes (round-cap checkpoint, failed, stuck/watchdog, interrupted, stopped, approved) instead of polling; the round cap is a checkpoint that waits for continue_job (or auto-continues under checkpointPolicy auto).",
+      "Start a local CLI runner job (implement → PR → review → fix loop). Pass notify to get a webhook POST when the job needs attention or finishes (round-cap checkpoint, token budget checkpoint, failed, stuck/watchdog, interrupted, stopped, approved) instead of polling; the round cap is a checkpoint that waits for continue_job (or auto-continues under checkpointPolicy auto).",
     inputSchema: {
       type: "object",
       properties: {
@@ -120,7 +120,7 @@ export const RUNNER_MCP_TOOLS = [
         },
         notify: {
           description:
-            'Webhook for this job (overrides the runner default; false disables it). {url, secret?, headers?, events?}. Each event is one JSON POST with Idempotency-Key / X-PRGenie-Delivery = "jobId:event:stageSeq" (dedupe on it), X-PRGenie-Signature "t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>" when secret (16+ chars) is set, retried with backoff for up to 24h, durable across runner restarts. events: changes_remaining (round-cap checkpoint, with per-round findings, files, loop check and a ready continue_job call), failed, stuck, interrupted, stopped, approved (default all). headers: e.g. a receiver sender key; never echoed back. A URL string is accepted as shorthand for {url}.',
+            'Webhook for this job (overrides the runner default; false disables it). {url, secret?, headers?, events?}. Each event is one JSON POST with Idempotency-Key / X-PRGenie-Delivery = "jobId:event:stageSeq" (dedupe on it), X-PRGenie-Signature "t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>" when secret (16+ chars) is set, retried with backoff for up to 24h, durable across runner restarts. events: changes_remaining (round-cap checkpoint, with per-round findings, files, loop check and a ready continue_job call), budget_exceeded (token budget checkpoint, with usage by stage and round and a ready continue_job call with a raised tokenBudget), failed, stuck, interrupted, stopped, approved (default all). headers: e.g. a receiver sender key; never echoed back. A URL string is accepted as shorthand for {url}.',
           type: "object",
           properties: {
             url: { type: "string" },
@@ -132,6 +132,7 @@ export const RUNNER_MCP_TOOLS = [
                 type: "string",
                 enum: [
                   "changes_remaining",
+                  "budget_exceeded",
                   "failed",
                   "stuck",
                   "interrupted",
@@ -159,6 +160,22 @@ export const RUNNER_MCP_TOOLS = [
             reminderIntervalMs: { type: "number" },
             maxReminders: { type: "number" },
           },
+        },
+        tokenBudget: {
+          type: "number",
+          description:
+            "Token budget for the whole job (total tokens incl. cache reads, as on the dashboard; 1000 to 1e10). When spent, the job pauses at the end of the current stage (stage budget_exceeded), sends the budget_exceeded notify event with usage so far, and waits; continue_job with a higher tokenBudget resumes where it paused. Default: runner setting tokenBudget; 0 or null = no budget.",
+        },
+        scopedReview: {
+          type: "boolean",
+          description:
+            "Scoped review mode: the reviewer splits findings into IN-SCOPE (blocking) and FOLLOW-UPS (outside this PR's scope). Follow-ups are filed (see followUpTarget) and never block: a CHANGES round whose findings are all follow-ups is treated as APPROVE. Default from runner settings (off).",
+        },
+        followUpTarget: {
+          type: "string",
+          enum: ["issue", "comment"],
+          description:
+            "Where scoped review files follow-ups: issue = one GitHub issue each plus a PR comment linking them; comment = one PR comment only. Default from runner settings (comment).",
         },
       },
       required: ["branch"],
@@ -228,7 +245,7 @@ export const RUNNER_MCP_TOOLS = [
   {
     name: "continue_job",
     description:
-      "Run additional fix→review round(s) on a terminal job (approved, changes_remaining, stuck, stopped, failed, or interrupted). extraRounds is cumulative: omit it to add 1 to maxRounds when a PR exists. Pass extraRounds 0 to retry within the existing cap when reviewRound is still below maxRounds. The response includes priorMaxRounds and maxRounds. When the job has no PR yet, re-runs its build stage on the same branch/worktree instead (then opens a PR when ready; extraRounds defaults to 0). For a terminal job, pass prompt here rather than steer_job when the job is approved, archived, or merged.",
+      "Run additional fix→review round(s) on a terminal job (approved, changes_remaining, budget_exceeded, stuck, stopped, failed, or interrupted). A budget_exceeded job resumes exactly where it paused (extraRounds defaults to 0) and needs tokenBudget above the tokens already used (or 0 to remove the budget). extraRounds is cumulative: omit it to add 1 to maxRounds when a PR exists. Pass extraRounds 0 to retry within the existing cap when reviewRound is still below maxRounds. The response includes priorMaxRounds and maxRounds. When the job has no PR yet, re-runs its build stage on the same branch/worktree instead (then opens a PR when ready; extraRounds defaults to 0). For a terminal job, pass prompt here rather than steer_job when the job is approved, archived, or merged.",
     inputSchema: {
       type: "object",
       properties: {
@@ -244,6 +261,11 @@ export const RUNNER_MCP_TOOLS = [
           type: "string",
           description:
             "Optional model override for the resumed stage: fix (default auto), or build on a pre-PR resume",
+        },
+        tokenBudget: {
+          type: "number",
+          description:
+            "New absolute token budget for the job (0 removes it). Required to resume a budget_exceeded job unless the budget was already raised; the budget_exceeded event includes a suggested value.",
         },
       },
       required: ["id"],
@@ -292,7 +314,7 @@ export const RUNNER_MCP_TOOLS = [
   {
     name: "settings",
     description:
-      "Read runner settings (no arguments) or patch defaults/drivers/watchdog (same fields as PATCH /api/settings).",
+      "Read runner settings (no arguments) or patch defaults/drivers/watchdog/webhook/checkpointPolicy, tokenBudget (default per-job token budget; null for none) and scopedReview {enabled, followUpTarget: issue|comment} (same fields as PATCH /api/settings).",
     inputSchema: {
       type: "object",
       properties: {

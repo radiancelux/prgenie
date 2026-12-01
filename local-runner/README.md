@@ -83,14 +83,14 @@ On startup the runner prints reachable URLs (loopback plus a best-effort LAN IP 
 
 ### MCP tools
 
-- `start_job` — `repoPath` or `remote`, `branch`, `promptFile` (code jobs), optional **`jobType`** / **`profile`** (`docs` | code), optional **`docsTemplate`** (`marketing` | `policy` | `research`), optional **`expectPr`** (`false` → finish approved when build succeeds with no PR), optional `reviewPromptFile`, `fixPromptFile`, `maxRounds`, `model` (every stage), optional **`stageModels`** (`{ build, review, rereview, fix, challenger }`), optional **`interrogateReview`** (second adversarial challenger pass after the primary reviewer — **off by default**; adds another full review model call per round), optional **`arenaImplement`** / **`arenaCandidates`** / **`arenaCandidateModels`** (parallel build arena — **off by default**; multiplies build cost), optional **`driver`** (id), `dryRun`, optional `ticketUrl` / `linearIssue` (when omitted, the runner parses `issue-<n>` from the branch name), optional `ticketUrls` (every ticket the job covers; http(s), at most 10), optional **`notify`** / `callbackUrl` (webhook pushed on `changes_remaining`, `approved`, `failed`, `stuck`, `interrupted`, `stopped`), optional **`checkpointPolicy`** (what happens at the round cap; see [Job notifications](#job-notifications-webhook-and-round-cap-checkpoints))
+- `start_job` — `repoPath` or `remote`, `branch`, `promptFile` (code jobs), optional **`jobType`** / **`profile`** (`docs` | code), optional **`docsTemplate`** (`marketing` | `policy` | `research`), optional **`expectPr`** (`false` → finish approved when build succeeds with no PR), optional `reviewPromptFile`, `fixPromptFile`, `maxRounds`, `model` (every stage), optional **`stageModels`** (`{ build, review, rereview, fix, challenger }`), optional **`interrogateReview`** (second adversarial challenger pass after the primary reviewer — **off by default**; adds another full review model call per round), optional **`arenaImplement`** / **`arenaCandidates`** / **`arenaCandidateModels`** (parallel build arena — **off by default**; multiplies build cost), optional **`driver`** (id), `dryRun`, optional `ticketUrl` / `linearIssue` (when omitted, the runner parses `issue-<n>` from the branch name), optional `ticketUrls` (every ticket the job covers; http(s), at most 10), optional **`notify`** / `callbackUrl` (webhook pushed on `changes_remaining`, `approved`, `failed`, `stuck`, `interrupted`, `stopped`), optional **`checkpointPolicy`** (what happens at the round cap; see [Job notifications](#job-notifications-webhook-and-round-cap-checkpoints)), optional **`tokenBudget`** (pause at `budget_exceeded` when the job has spent this many tokens; see [Token budget checkpoint](#token-budget-checkpoint)), optional **`scopedReview`** / **`followUpTarget`** (`issue` | `comment`; see [Scoped review](#scoped-review))
 - `list_jobs` — optional `includeArchived` (archived jobs carry `archivedAt`)
 - `get_job` — status + log tail (also resolves archived jobs, read-only)
 - `steer_job` — queue follow-up text for the next agent step on a **running** job, or as pending guidance applied on the next `continue_job` when the job is `failed`, `stuck`, `interrupted`, `stopped`, or `changes_remaining`. Refuses `approved`, archived, and merged jobs; for those, pass `prompt` to `continue_job` / `POST …/continue`.
 - `stop_job`
 - `archive_job` — `id`; removes a finished job from the dashboard (see [Removing jobs](#removing-jobs-archive)). Errors while the job is running.
 - `restore_job` — `id`; moves an archived job back. Errors if a live job already uses that id.
-- `continue_job` — `id`, optional `prompt` / `promptFile`, `extraRounds`, optional `model` (fix stage). Runs additional fix→review round(s) on a **terminal** job (`approved`, `changes_remaining`, `stuck`, `stopped`, `failed`, `interrupted`) when a PR exists. `extraRounds` is **cumulative**: omitting it defaults to 1 and raises `maxRounds`. Pass `extraRounds: 0` to retry without raising the cap, as long as `reviewRound < maxRounds` (unused budget remains). The response includes `priorMaxRounds` and `maxRounds` so you can see the before/after cap. When there is **no PR yet**, any allowed terminal job re-runs its **build** stage on the same branch and worktree (`extraRounds` defaults to 0, and `model` overrides the build model). Refuses archived jobs (restore first), jobs a live worker still owns, and branches held by another active job.
+- `continue_job` — `id`, optional `prompt` / `promptFile`, `extraRounds`, optional `model` (fix stage), optional **`tokenBudget`** (new absolute budget; `0` removes it). Runs additional fix→review round(s) on a **terminal** job (`approved`, `changes_remaining`, `budget_exceeded`, `stuck`, `stopped`, `failed`, `interrupted`) when a PR exists. A `budget_exceeded` job resumes exactly where it paused (`extraRounds` defaults to 0) and is refused until `tokenBudget` leaves room above the tokens already used. `extraRounds` is **cumulative**: omitting it defaults to 1 and raises `maxRounds`. Pass `extraRounds: 0` to retry without raising the cap, as long as `reviewRound < maxRounds` (unused budget remains). The response includes `priorMaxRounds` and `maxRounds` so you can see the before/after cap. When there is **no PR yet**, any allowed terminal job re-runs its **build** stage on the same branch and worktree (`extraRounds` defaults to 0, and `model` overrides the build model). Refuses archived jobs (restore first), jobs a live worker still owns, and branches held by another active job.
 - `extend_job_watchdog` — `id`, plus `stageCapMs` (raise the running job's cap, up to 8h) and/or `grantRecovery: true` (one more recovery attempt, maximum 3). Refuses jobs that are not `building` / `reviewing` / `fixing`, and archived jobs. Same payload as `POST /api/jobs/:id/watchdog`.
 - `restart_runner` — adoption preview for graceful HTTP restart (pair with `prgenie restart` or `POST /api/runner/restart`).
 - `test_notify` — send one signed sample event to the runner's saved webhook, or to `url` / `secret` / `headers` you pass. Same as `POST /api/notify/test`.
@@ -98,7 +98,7 @@ On startup the runner prints reachable URLs (loopback plus a best-effort LAN IP 
 
 ### Job stages
 
-`building` → `reviewing` (round N) → `fixing` → … → `approved` | `changes_remaining` | `stuck` | `failed` | `stopped` | `interrupted` (worker died; see [Restart and upgrade](#restart-and-upgrade-while-jobs-run))
+`building` → `reviewing` (round N) → `fixing` → … → `approved` | `changes_remaining` | `budget_exceeded` (token budget spent; paused at a stage boundary) | `stuck` | `failed` | `stopped` | `interrupted` (worker died; see [Restart and upgrade](#restart-and-upgrade-while-jobs-run))
 
 Default **`maxRounds`** = 3 (review/fix cycles). N review rounds allow at most N−1 intervening fix passes. Reviewer must post **one** GitHub issue comment on the PR ending with `VERDICT: APPROVE` or `VERDICT: CHANGES` (built-in default review prompt enforces this). The runner also accepts the same `VERDICT:` line on PR review bodies as a fallback. If neither has a verdict for the round (for example, a custom `reviewPromptFile` that asks for a verdict line but not a PR comment), the runner reads the `VERDICT:` line from the reviewer's final message instead, posts that message to the PR as a comment so the fixer and humans can see it, and notes this in the job log. A posted GitHub verdict always wins over the local one. The job fails only when no verdict is found anywhere.
 
@@ -215,6 +215,7 @@ When a job reaches an attention or terminal state the runner **pushes** an event
 | Event               | When                                                                                                                    |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `changes_remaining` | Round cap reached with the reviewer still asking for changes. This is a **checkpoint**, not a stop (see below).         |
+| `budget_exceeded`   | The job spent its `tokenBudget`. Paused at the end of a stage; a **checkpoint** like the round cap (see below).         |
 | `approved`          | Reviewer approved.                                                                                                      |
 | `failed`            | Job failed (agent error, GitHub access, worktree, ...).                                                                 |
 | `stuck`             | Watchdog stall / exhausted recovery, no-PR guard, or the worker supervisor killed a silent worker (`"watchdog": true`). |
@@ -356,6 +357,29 @@ Example body (the genuine-flutter round-cap case):
 | `maxReminders`        | 2        | reminders per checkpoint (0 turns them off)                       |
 
 `auto` never continues when loop detection flags repeats or the ceiling is reached; the event says why (`waitReason`) and the checkpoint waits with reminders like `wait`. Reminders are `changes_remaining` events with `reminder: n` and key `<key>:reminder-<n>`. A shorthand `"checkpointPolicy": "auto"` is accepted.
+
+Every event also carries `tokens`: `used` (input, output, cache read/write, total), `budget`, `byStage` (`build`, `review`, `fix`) and `perRound` (`[{ round, total }]`). Each `checkpoint.rounds[]` entry has `tokens` (`review`, `fix`, `total`) for that round.
+
+### Token budget checkpoint
+
+`tokenBudget` caps the tokens one job may spend (the dashboard **Tokens** total: input + output + cache reads/writes from the agent log). Set it per job on `start_job`, or runner-wide in **Setup → Token budget & scoped review** / `settings.tokenBudget` (`null` = none, the default). A job's own value wins; `0` or `null` on the job turns it off.
+
+The runner checks the budget at stage boundaries: before each review (after the build or a fix) and after a `CHANGES` review (before the fix). When the job has spent its budget it stops at **`budget_exceeded`** (it never kills a running stage) and sends the `budget_exceeded` event with:
+
+- `budget`: `budget`, `used`, `overBy`, `after` (the stage that just finished), `resumeStage` (`reviewing` or `fixing`), `byStage`, per-round `rounds[].tokens`, and `suggestedBudget`;
+- `budget.continue`: the ready-made call, `continue_job { id, tokenBudget: suggestedBudget }`. It resumes exactly where the job paused, with no extra rounds.
+
+A budget pause never auto-continues, even under `checkpointPolicy` `auto`: spending more needs someone to raise the budget. It does send reminders on the `checkpointPolicy` interval. `continue_job` without a `tokenBudget` above the tokens already used is refused with the suggested value. Webhook event lists saved before this event existed get `budget_exceeded` added when they include `changes_remaining`.
+
+### Scoped review
+
+Off by default. With `scopedReview` on (per job, or **Setup → Scoped review by default** / `settings.scopedReview.enabled`), the reviewer ends its message with an `IN-SCOPE:` list (blocking problems in what this PR adds or changes) and a `FOLLOW-UPS:` list (problems outside the PR's scope: pre-existing code, unrelated files, nice-to-haves), then the verdict. Follow-ups never block:
+
+- a `CHANGES` round whose findings are all follow-ups is treated as `APPROVE` (logged, and said in the PR comment);
+- new follow-ups are filed per `followUpTarget` (`settings.scopedReview.followUpTarget`): `comment` (default) lists them in one PR comment; `issue` opens one GitHub issue each, then posts the PR comment linking them. At most 5 per round and 15 per job; repeats of an already-filed follow-up are skipped;
+- round history (and loop detection) only counts in-scope findings; each round lists its `followUps`, and the job keeps `followUps` with issue URLs.
+
+A review without the two sections keeps the reviewer's verdict. When interrogate review verifies a challenger finding, that round stays `CHANGES`.
 
 ### Grok Bot routine webhook trigger
 

@@ -26,6 +26,7 @@ export const DOCS_STAGE_LABELS: Record<string, string> = {
   fixing: "Revising",
   approved: "Ready to publish",
   changes_remaining: "Needs edits",
+  budget_exceeded: "Budget paused",
   stuck: "Blocked",
   failed: "Problem",
   stopped: "Stopped",

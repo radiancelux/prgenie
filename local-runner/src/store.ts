@@ -1,4 +1,5 @@
 import { access, mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { resolveTokenBudget } from "./token-budget.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { cleanupOrphanedJsonTemps, readUtf8WithRetry, writeJsonFile } from "./json-file.js";
@@ -464,7 +465,13 @@ export async function createJob(
       : {}),
     ...(args.notify !== undefined ? { notify: args.notify } : {}),
     ...(args.checkpointPolicy ? { checkpointPolicy: args.checkpointPolicy } : {}),
+    ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}),
+    ...(args.scopedReview !== undefined ? { scopedReview: args.scopedReview } : {}),
+    ...(args.followUpTarget ? { followUpTarget: args.followUpTarget } : {}),
   };
+  const scopedReview =
+    args.scopedReview !== undefined ? args.scopedReview : settings.scopedReview.enabled;
+  const followUpTarget = args.followUpTarget ?? settings.scopedReview.followUpTarget;
   const interrogateReview =
     args.interrogateReview !== undefined ? args.interrogateReview : settings.interrogateReview;
   const arenaImplement =
@@ -509,6 +516,8 @@ export async function createJob(
         arenaImplement,
         arenaCandidates,
         ...(arenaCandidateModels?.length ? { arenaCandidateModels } : {}),
+        scopedReview,
+        followUpTarget,
       };
     })(),
     watchdog: {
@@ -531,6 +540,7 @@ export async function createJob(
     ...(ticketUrls.length > 1 ? { ticketUrls } : {}),
     title,
     tokenUsage: null,
+    tokenBudget: resolveTokenBudget(args.tokenBudget, settings.tokenBudget),
     ciStatus: null,
     lastVerdict: null,
     error: null,
