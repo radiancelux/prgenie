@@ -1,5 +1,6 @@
 import { workerBudgetForJob } from "./job-worker-monitor.js";
 import type { JobRecord } from "./types.js";
+import { fmtTokenCount } from "./token-budget.js";
 import { maskJobNotify } from "./notify-config.js";
 import type { JobNotificationView } from "./notify-outbox.js";
 
@@ -66,6 +67,12 @@ function jobActivityMessageBase(job: JobRecord): string | null {
   }
   if (job.statusDetail?.reason) {
     return formatStatusDetail(job.statusDetail);
+  }
+  if (job.stage === "budget_exceeded") {
+    const b = job.budgetPause;
+    const used = fmtTokenCount(b?.used ?? job.tokenUsage?.total ?? 0);
+    const budget = fmtTokenCount(b?.budget ?? job.tokenBudget ?? 0);
+    return `Token budget reached (${used}/${budget}); continue with a higher tokenBudget`;
   }
   if (!ACTIVE_STAGES.has(job.stage) || job.stopRequested) return null;
   if (!job.dryRun && !job.worktreePath) {

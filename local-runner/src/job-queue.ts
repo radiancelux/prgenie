@@ -90,6 +90,7 @@ const RESUMABLE_TERMINAL_STAGES = new Set([
   "stuck",
   "stopped",
   "changes_remaining",
+  "budget_exceeded",
   "interrupted",
 ]);
 

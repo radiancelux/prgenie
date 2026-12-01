@@ -21,7 +21,8 @@ import {
   parseWatchdogPolicy,
 } from "./runner-policy.js";
 import { normalizeStageModels } from "./job-models.js";
-import type { CheckpointPolicy } from "./types.js";
+import type { CheckpointPolicy, FollowUpTarget } from "./types.js";
+import { TOKEN_BUDGET_MAX, TOKEN_BUDGET_MIN } from "./token-budget.js";
 import {
   DEFAULT_CHECKPOINT_POLICY,
   parseCheckpointPolicy,
@@ -125,7 +126,45 @@ export type RunnerSettings = {
   webhook: WebhookSettings;
   /** What happens at the round cap (#277): wait for a PM, or auto-continue within a ceiling. */
   checkpointPolicy: CheckpointPolicy;
+  /**
+   * Default token budget per job (#280; total tokens incl. cache). null = no budget. A job over
+   * budget pauses at `budget_exceeded` after its current stage; continue_job raises it.
+   */
+  tokenBudget: number | null;
+  /** Scoped review mode default (#280); off by default. */
+  scopedReview: ScopedReviewSettings;
 };
+
+export type ScopedReviewSettings = {
+  enabled: boolean;
+  /** `issue`: open a GitHub issue per follow-up (plus a PR comment); `comment`: PR comment only. */
+  followUpTarget: FollowUpTarget;
+};
+
+export const DEFAULT_SCOPED_REVIEW: ScopedReviewSettings = {
+  enabled: false,
+  followUpTarget: "comment",
+};
+
+/** Settings value: positive integer in range, or null for none (0 / null / "" clear it). */
+export function parseTokenBudget(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "" || raw === 0) return null;
+  const n = typeof raw === "string" ? Number(raw) : raw;
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return null;
+  return Math.min(TOKEN_BUDGET_MAX, Math.max(TOKEN_BUDGET_MIN, Math.floor(n)));
+}
+
+export function parseScopedReviewSettings(raw: unknown): ScopedReviewSettings {
+  const o =
+    raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  return {
+    enabled: typeof o.enabled === "boolean" ? o.enabled : DEFAULT_SCOPED_REVIEW.enabled,
+    followUpTarget:
+      o.followUpTarget === "issue" || o.followUpTarget === "comment"
+        ? o.followUpTarget
+        : DEFAULT_SCOPED_REVIEW.followUpTarget,
+  };
+}
 
 export type DriverEntryPublic = Omit<DriverEntry, "apiKey"> & {
   apiKeyMasked: string | null;
@@ -222,6 +261,8 @@ const DEFAULT: RunnerSettings = {
     events: [...DEFAULT_WEBHOOK_SETTINGS.events],
   },
   checkpointPolicy: { ...DEFAULT_CHECKPOINT_POLICY },
+  tokenBudget: null,
+  scopedReview: { ...DEFAULT_SCOPED_REVIEW },
 };
 
 function parseNotifyEvents(raw: Partial<NotifyEventSettings> | undefined): NotifyEventSettings {
@@ -366,6 +407,8 @@ function parseSettings(raw: Partial<RunnerSettings>): RunnerSettings {
     githubAccounts: parseGithubAccounts(raw.githubAccounts),
     webhook: parseWebhookSettings(raw.webhook),
     checkpointPolicy: parseCheckpointPolicy(raw.checkpointPolicy),
+    tokenBudget: parseTokenBudget(raw.tokenBudget),
+    scopedReview: parseScopedReviewSettings(raw.scopedReview),
   };
 }
 
@@ -447,6 +490,10 @@ export type SettingsPatch = {
   webhook?: WebhookSettingsPatch;
   /** Merged over the current policy (#277). */
   checkpointPolicy?: Partial<CheckpointPolicy>;
+  /** Default job token budget (#280); null or 0 clears it. */
+  tokenBudget?: number | null;
+  /** Merged over the current scoped review settings (#280). */
+  scopedReview?: Partial<ScopedReviewSettings>;
 };
 
 export class SettingsConflictError extends Error {
@@ -555,6 +602,9 @@ export async function saveSettings(dataDir: string, patch: SettingsPatch): Promi
         : current.githubAccounts,
     webhook: mergeWebhookSettings(current.webhook, patch.webhook),
     checkpointPolicy: { ...current.checkpointPolicy, ...(patch.checkpointPolicy ?? {}) },
+    tokenBudget:
+      patch.tokenBudget !== undefined ? parseTokenBudget(patch.tokenBudget) : current.tokenBudget,
+    scopedReview: { ...current.scopedReview, ...(patch.scopedReview ?? {}) },
   });
   await atomicWriteJson(runnerSettingsFile(dataDir), next);
   return next;

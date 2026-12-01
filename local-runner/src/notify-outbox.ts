@@ -9,6 +9,7 @@
  * sending the same record at once, and the idempotency key lets receivers drop the rare repeat
  * after a crash mid-send.
  */
+import { buildBudgetInfo, fmtTokenCount, notifyTokens } from "./token-budget.js";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, unlink } from "node:fs/promises";
 import os from "node:os";
@@ -195,6 +196,16 @@ export function notifyEventForJob(job: JobRecord): JobNotifyEventInfo | null {
         watchdog: false,
         reason: `Round cap reached (${job.reviewRound}/${job.maxRounds}) with VERDICT: CHANGES; continue_job to add rounds or review the PR`,
       };
+    case "budget_exceeded": {
+      const b = job.budgetPause;
+      const used = fmtTokenCount(b?.used ?? job.tokenUsage?.total ?? 0);
+      const budget = fmtTokenCount(b?.budget ?? job.tokenBudget ?? 0);
+      return {
+        event: "budget_exceeded",
+        watchdog: false,
+        reason: `Token budget reached (${used}/${budget} tokens) after ${b?.after ?? "a stage"}; continue_job with a higher tokenBudget to resume`,
+      };
+    }
     case "failed":
       return { event: "failed", watchdog: watchdogText, reason: err || "Job failed" };
     case "stuck":
@@ -215,6 +226,7 @@ export function notifyEventForJob(job: JobRecord): JobNotifyEventInfo | null {
 const EVENT_HEADLINE: Record<JobNotifyEvent, string> = {
   approved: "Approved",
   changes_remaining: "Round cap reached with changes remaining",
+  budget_exceeded: "Token budget reached",
   failed: "Job failed",
   stuck: "Job stuck",
   stopped: "Job stopped",
@@ -250,7 +262,12 @@ export function buildJobNotifyPayload(
           Date.parse(occurredAt),
         )
       : undefined;
+  const budget = info.event === "budget_exceeded" ? buildBudgetInfo(job) : undefined;
+  const tokens = job.tokenUsage || job.tokenBudget ? notifyTokens(job) : undefined;
   let tail = info.reason;
+  if (budget) {
+    tail = `${info.reason}. Continue with continue_job ${JSON.stringify(budget.continue.args)}.`;
+  }
   if (checkpoint) {
     tail = checkpoint.autoContinueAt
       ? `Checkpoint: auto-continue +${checkpoint.suggestedExtraRounds} at ${checkpoint.autoContinueAt} unless someone continues first.`
@@ -282,6 +299,8 @@ export function buildJobNotifyPayload(
     text: `${opts.test ? "[TEST] " : ""}PR Genie: ${EVENT_HEADLINE[info.event]} — ${repoForJob(job)} ${branch} (round ${rounds.used}/${rounds.max}).${pr} ${tail}`.trim(),
     runner: { name: "prgenie-local-runner", version: runnerCliVersion() },
     ...(checkpoint ? { checkpoint } : {}),
+    ...(budget ? { budget } : {}),
+    ...(tokens ? { tokens } : {}),
   };
 }
 
@@ -309,6 +328,7 @@ export function emailWantsEvent(info: JobNotifyEventInfo, events: NotifyEventSet
   switch (info.event) {
     case "approved":
     case "changes_remaining":
+    case "budget_exceeded":
       return true;
     case "failed":
       return events.onFailed;
@@ -393,7 +413,7 @@ export async function enqueueJobTransition(
         ? {}
         : { skipped: job.dryRun ? "dry run" : "no webhook or email configured for this event" }),
       lease: null,
-      ...(payload.checkpoint
+      ...(payload.checkpoint || payload.budget
         ? { checkpoint: { reminders: 0, lastReminderAt: null, autoContinue: null } }
         : {}),
     };
@@ -818,14 +838,25 @@ export async function runCheckpointTick(
   const now = deps.now ?? Date.now;
   let settings: RunnerSettings | undefined;
   for (const job of jobs) {
-    if (job.stage !== "changes_remaining" || job.archivedAt || job.dryRun) continue;
+    const isBudget = job.stage === "budget_exceeded";
+    if ((job.stage !== "changes_remaining" && !isBudget) || job.archivedAt || job.dryRun) continue;
+    const event: JobNotifyEvent = isBudget ? "budget_exceeded" : "changes_remaining";
     const seq = job.stageSeq ?? 0;
-    const file = recordFile(config.dataDir, job.id, "changes_remaining", seq);
+    const file = recordFile(config.dataDir, job.id, event, seq);
     try {
       settings = settings ?? (await loadSettings(config.dataDir));
       const policy = resolveCheckpointPolicy(settings.checkpointPolicy, job.input.checkpointPolicy);
       const changedMs = Date.parse(job.stageChangedAt ?? job.updatedAt);
-      const info = buildCheckpointInfo(job, policy, changedMs);
+      const roundInfo = buildCheckpointInfo(job, policy, changedMs);
+      // A budget pause never auto-continues (#280): spending more needs a raised budget.
+      const info = isBudget
+        ? {
+            ...roundInfo,
+            autoContinueAt: null,
+            suggestedExtraRounds: null,
+            waitReason: "Token budget reached: continue_job with a higher tokenBudget to resume",
+          }
+        : roundInfo;
       const claimed = await withOutboxLock(config.dataDir, async () => {
         const rec = await readRecord(file);
         if (!rec) return null;
@@ -903,15 +934,17 @@ async function enqueueReminder(
 ): Promise<void> {
   const nowMs = (opts.now ?? Date.now)();
   const windowMs = opts.retryWindowMs ?? DEFAULT_RETRY_WINDOW_MS;
-  const file = recordFile(config.dataDir, job.id, "changes_remaining", rec.stageSeq, `-r${n}`);
+  const event = rec.event;
+  const file = recordFile(config.dataDir, job.id, event, rec.stageSeq, `-r${n}`);
   const key = `${rec.idempotencyKey}:reminder-${n}`;
   const minutes = Math.round((nowMs - Date.parse(rec.payload.occurredAt)) / 60_000);
+  const isBudget = event === "budget_exceeded";
   const payload: JobNotifyPayload = {
     ...rec.payload,
     idempotencyKey: key,
     reminder: n,
-    checkpoint: info,
-    text: `Reminder ${n}/${info.maxReminders}: ${rec.payload.branch} has waited ${minutes} min at the round-cap checkpoint. ${rec.payload.text}`,
+    ...(isBudget ? { budget: buildBudgetInfo(job) } : { checkpoint: info }),
+    text: `Reminder ${n}/${info.maxReminders}: ${rec.payload.branch} has waited ${minutes} min at the ${isBudget ? "token budget" : "round-cap"} checkpoint. ${rec.payload.text}`,
   };
   const deliveries = rec.deliveries
     .filter((d) => d.channel === "webhook" || d.channel === "email")
@@ -922,7 +955,7 @@ async function enqueueReminder(
       version: 1,
       idempotencyKey: key,
       jobId: job.id,
-      event: "changes_remaining",
+      event,
       stageSeq: rec.stageSeq,
       createdAt: iso(nowMs),
       payload,

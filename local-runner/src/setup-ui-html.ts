@@ -157,6 +157,7 @@ export function setupUiHtml(
     <label class="toggle-row"><input type="checkbox" id="webhookSecretClear" /> Clear stored secret</label>
     <fieldset class="min-w-0"><legend class="meta">Events</legend>
       <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="changes_remaining" /> Round-cap checkpoint (changes_remaining)</label>
+      <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="budget_exceeded" /> Token budget checkpoint (budget_exceeded)</label>
       <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="failed" /> Failed</label>
       <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="stuck" /> Stuck / watchdog stall</label>
       <label class="toggle-row"><input type="checkbox" class="webhookEvent" data-event="interrupted" /> Interrupted</label>
@@ -186,6 +187,18 @@ export function setupUiHtml(
     </label>
     <label class="block min-w-0">Reminders per checkpoint
       <input type="number" id="checkpointMaxReminders" min="0" max="10" step="1" />
+    </label>
+  </div>
+  <div class="panel" id="budgetPanel">
+    <h2 style="margin-top:0;">Token budget &amp; scoped review</h2>
+    <p class="meta">Default token budget per job (total tokens incl. cache reads, as on the dashboard). When a job spends it, it pauses after the current stage (<code>budget_exceeded</code>), sends the budget checkpoint notification with usage by stage and round, and waits for <code>continue_job</code> with a higher <code>tokenBudget</code>. Budget pauses never auto-continue. Empty = no budget; a job's own <code>tokenBudget</code> wins.</p>
+    <label class="block min-w-0">Default token budget (tokens)
+      <input type="number" id="tokenBudget" min="1000" step="1000" placeholder="No budget" />
+    </label>
+    <p class="meta">Scoped review: the reviewer separates blocking in-scope findings from follow-ups outside the PR's scope. Follow-ups are filed instead of blocking, so a small fix can converge.</p>
+    <label class="toggle-row"><input type="checkbox" id="scopedReviewEnabled" /> Scoped review by default</label>
+    <label class="block min-w-0">File follow-ups as
+      <select id="followUpTarget"><option value="comment">PR comment only</option><option value="issue">GitHub issue each (plus a PR comment)</option></select>
     </label>
   </div>
   <div class="panel">
@@ -562,6 +575,11 @@ export function setupUiHtml(
         },
         webhook: webhookPatchFromForm(),
         checkpointPolicy: checkpointFromForm(),
+        tokenBudget: Math.trunc(Number(document.getElementById("tokenBudget").value)) || null,
+        scopedReview: {
+          enabled: document.getElementById("scopedReviewEnabled").checked,
+          followUpTarget: document.getElementById("followUpTarget").value === "issue" ? "issue" : "comment",
+        },
         drivers,
         presets: { repos: repoPresets },
         jobTypes: {
@@ -653,6 +671,10 @@ export function setupUiHtml(
       document.getElementById("checkpointMaxTotalRounds").value = c.maxTotalRounds || 10;
       document.getElementById("checkpointReminderMin").value = Math.round((c.reminderIntervalMs || 3600000) / 60000);
       document.getElementById("checkpointMaxReminders").value = c.maxReminders ?? 2;
+      document.getElementById("tokenBudget").value = loaded && loaded.tokenBudget ? loaded.tokenBudget : "";
+      const sr = (loaded && loaded.scopedReview) || {};
+      document.getElementById("scopedReviewEnabled").checked = Boolean(sr.enabled);
+      document.getElementById("followUpTarget").value = sr.followUpTarget === "issue" ? "issue" : "comment";
     }
 
     function webhookPatchFromForm() {

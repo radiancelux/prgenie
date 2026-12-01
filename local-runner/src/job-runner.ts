@@ -36,8 +36,22 @@ import {
 import { loadJob, readLogTail, saveJob } from "./store.js";
 import { deliverDueNotifications, enqueueJobTransition } from "./notify-outbox.js";
 import { recordReviewRound } from "./round-history.js";
-import type { JobEvent, JobRecord, JobStage } from "./types.js";
+import type { JobBudgetPause, JobEvent, JobRecord, JobStage } from "./types.js";
+import { ghRaw } from "./github.js";
 import { sumTokenUsageFromLog } from "./usage.js";
+import { accountStageTokens, budgetExhausted, jobTokensUsed } from "./token-budget.js";
+import {
+  fileFollowUps,
+  followUpTargetFor,
+  newFollowUps,
+  parseScopedFindings,
+  resolveScopedVerdict,
+  SCOPED_REVIEW_SUPPLEMENT,
+  scopedReviewEnabled,
+  type ScopedFindings,
+} from "./scoped-review.js";
+import { restCreateIssue } from "./github-rest.js";
+import { repoSlugFromPrUrl } from "./ci.js";
 import {
   branchHasNoCommitsBeyondBase,
   cloneRepo,
@@ -182,6 +196,7 @@ async function notify(
 const NOTIFY_STAGES = new Set<JobStage>([
   "approved",
   "changes_remaining",
+  "budget_exceeded",
   "failed",
   "stuck",
   "stopped",
@@ -387,6 +402,12 @@ async function runAgentStage(
   );
 
   await runAfterAgentStageHook();
+  // Attribute this stage's tokens (#280) before anything can return.
+  const usageNow = await sumTokenUsageFromLog(job.logPath).catch(() => null);
+  if (usageNow) {
+    job.tokenUsage = usageNow;
+    accountStageTokens(job, stage, usageNow);
+  }
   if (!wd.ok) {
     job.error = setJobError(job.error, `watchdog: ${wd.reason}`);
     return null;
@@ -502,6 +523,41 @@ async function persistJob(
 }
 
 const STAGES_CLEAR_ERROR = new Set<JobStage>(["building", "reviewing", "fixing", "approved"]);
+
+/**
+ * Token budget checkpoint (#280): when the job has spent its budget, pause at this safe point
+ * (`budget_exceeded`, which notifies) and return true. continue_job with a raised tokenBudget
+ * resumes at `resumeStage`.
+ */
+async function pauseIfOverBudget(
+  config: RunnerConfig,
+  job: JobRecord,
+  control: JobControl,
+  after: JobBudgetPause["after"],
+  resumeStage: JobBudgetPause["resumeStage"],
+  cb?: JobCallbacks,
+): Promise<boolean> {
+  const usage = await sumTokenUsageFromLog(job.logPath).catch(() => null);
+  if (usage) job.tokenUsage = usage;
+  if (!budgetExhausted(job)) return false;
+  const used = jobTokensUsed(job);
+  const budget = job.tokenBudget ?? 0;
+  job.budgetPause = {
+    at: new Date().toISOString(),
+    budget,
+    used,
+    resumeStage,
+    after,
+  };
+  await runnerLog(
+    cb,
+    job,
+    `[runner] Token budget reached: ${used} of ${budget} tokens after ${after}. Paused (budget_exceeded); continue_job with a higher tokenBudget resumes at ${resumeStage}.`,
+  );
+  await setStage(config, job, "budget_exceeded", control, cb);
+  emit(cb, job, { type: "done", stage: "budget_exceeded" });
+  return true;
+}
 
 async function setStage(
   config: RunnerConfig,
@@ -1118,8 +1174,13 @@ async function runJobLoopInner(
       if (!ok) return;
     }
 
+    let lastStageRan: JobBudgetPause["after"] =
+      job.stage === "building" || job.reviewRound === 0 ? "building" : "fixing";
     while (job.reviewRound <= job.maxRounds) {
       if (await checkStop()) return;
+      if (await pauseIfOverBudget(config, job, control, lastStageRan, "reviewing", callbacks)) {
+        return;
+      }
 
       job.reviewRound += 1;
       await setStage(config, job, "reviewing", control, callbacks);
@@ -1145,9 +1206,12 @@ async function runJobLoopInner(
         callbacks,
       );
       const interrogate = interrogateReviewEnabled(job, settings);
+      const scopedOn = !job.dryRun && scopedReviewEnabled(job, settings);
       let reviewPrompt = reviewPromptRaw + reviewRoundSupplement(job.reviewRound);
       if (reviewBase) reviewPrompt += baseBranchPromptSection(reviewBase, "reviewing");
       if (interrogate) reviewPrompt += INTERROGATE_PRIMARY_REVIEW_SUPPLEMENT;
+      if (scopedOn) reviewPrompt += SCOPED_REVIEW_SUPPLEMENT;
+      let interrogateVerified = 0;
       const reviewSteer = control.drainSteer();
       const prLabel = job.dryRun ? "(dry run — simulated PR)" : String(job.prUrl);
       const reviewFull = reviewSteer
@@ -1259,6 +1323,7 @@ async function runJobLoopInner(
             outputFormat,
           );
           verdict = resolveInterrogateVerdict(primaryVerdict, verifiedRound.verified);
+          interrogateVerified = verifiedRound.verified.length;
           const combined = buildCombinedInterrogateComment({
             primaryText,
             verified: verifiedRound.verified,
@@ -1284,12 +1349,53 @@ async function runJobLoopInner(
         await setStage(config, job, "failed", control, callbacks);
         return;
       }
+      const reviewerText = reviewerFinalText(reviewRun.output, outputFormat);
+      let scoped: ScopedFindings | null = null;
+      let scopedApprove = false;
+      if (scopedOn && job.prNumber != null) {
+        // Scoped review (#280): out-of-scope follow-ups are filed, never blocking.
+        scoped = parseScopedFindings(reviewerText);
+        if (interrogateVerified === 0) {
+          const r = resolveScopedVerdict(verdict, scoped);
+          verdict = r.verdict;
+          scopedApprove = r.scopedApprove;
+        }
+        const fresh = newFollowUps(job, scoped.followUps);
+        const prNumber = job.prNumber;
+        const followSlug = repoSlugFromPrUrl(job.prUrl);
+        await fileFollowUps(
+          job,
+          job.reviewRound,
+          fresh,
+          followUpTargetFor(job, settings),
+          scopedApprove,
+          {
+            createIssue: (issue) => restCreateIssue(wt, issue, followSlug, ghRaw),
+            postComment: (body) => postPrComment(wt, prNumber, body),
+            log: (line) => runnerLog(callbacks, job, line),
+          },
+        ).catch(() => undefined);
+        if (scopedApprove) {
+          await runnerLog(
+            callbacks,
+            job,
+            "[runner] Scoped review: no in-scope findings; treating the round as VERDICT: APPROVE.",
+          );
+        }
+      }
       job.lastVerdict = verdict;
       await recordReviewRound(job, {
         verdict,
-        reviewerText: reviewerFinalText(reviewRun.output, outputFormat),
+        reviewerText,
         cwd: wt,
         headSha: job.dryRun ? null : await readHeadSha(wt).catch(() => null),
+        ...(scoped?.structured
+          ? {
+              findings: scoped.inScope,
+              followUps: scoped.followUps.map((f) => f.title),
+              scopedApprove,
+            }
+          : {}),
       }).catch(() => undefined);
       await persistJob(config, job, control);
 
@@ -1317,6 +1423,7 @@ async function runJobLoopInner(
         emit(callbacks, job, { type: "done", stage: "changes_remaining" });
         return;
       }
+      if (await pauseIfOverBudget(config, job, control, "reviewing", "fixing", callbacks)) return;
 
       if (
         !(await runFixStage(
@@ -1335,6 +1442,7 @@ async function runJobLoopInner(
         return;
       }
       if (await checkStop()) return;
+      lastStageRan = "fixing";
       // loop continues to next review round
     }
   } catch (err) {

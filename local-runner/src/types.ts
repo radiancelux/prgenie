@@ -7,7 +7,9 @@ export type JobStage =
   | "stuck"
   | "failed"
   | "stopped"
-  | "interrupted";
+  | "interrupted"
+  /** Paused at a safe point because the job's token budget ran out (#280); continue_job resumes. */
+  | "budget_exceeded";
 
 export type JobWorkerState = {
   pid: number;
@@ -23,7 +25,52 @@ export type JobProfile = "code" | "docs" | "compute";
 
 /** Job notify events (#277): one per attention/terminal stage transition. */
 export type JobNotifyEvent =
-  "approved" | "changes_remaining" | "failed" | "stuck" | "stopped" | "interrupted";
+  | "approved"
+  | "changes_remaining"
+  | "budget_exceeded"
+  | "failed"
+  | "stuck"
+  | "stopped"
+  | "interrupted";
+
+/** Where scoped review files out-of-scope findings (#280). */
+export type FollowUpTarget = "issue" | "comment";
+
+/** Tokens spent in one review round (#280): its review pass(es) and the fix that followed. */
+export type RoundTokens = {
+  review: TokenUsage | null;
+  fix: TokenUsage | null;
+  total: TokenUsage;
+};
+
+/** Tokens by stage kind across the whole job (#280). */
+export type JobStageTokens = {
+  build: TokenUsage;
+  review: TokenUsage;
+  fix: TokenUsage;
+};
+
+/** Where a job paused for its token budget and what continue_job resumes (#280). */
+export type JobBudgetPause = {
+  at: string;
+  budget: number;
+  used: number;
+  /** Stage the job resumes at on continue_job. */
+  resumeStage: "reviewing" | "fixing";
+  /** Which stage just finished when the budget check tripped. */
+  after: "building" | "reviewing" | "fixing";
+};
+
+/** An out-of-scope finding scoped review filed instead of blocking (#280). */
+export type JobFollowUp = {
+  round: number;
+  title: string;
+  detail?: string;
+  filedAs: FollowUpTarget;
+  /** GitHub issue URL when filedAs is issue and creation worked. */
+  url?: string | null;
+  error?: string;
+};
 
 /**
  * Per-job (or runner-default) webhook target (#277). `secret` signs each POST (HMAC-SHA256);
@@ -60,6 +107,12 @@ export type JobRoundSummary = {
   filesChanged: string[];
   filesChangedTruncated?: boolean;
   headSha: string | null;
+  /** Tokens spent in this round (#280); fix tokens are added when the fix stage finishes. */
+  tokens?: RoundTokens;
+  /** Scoped review (#280): out-of-scope findings split off this round instead of blocking. */
+  followUps?: string[];
+  /** Scoped review turned a CHANGES with only out-of-scope findings into APPROVE (#280). */
+  scopedApprove?: boolean;
 };
 
 /** What happens at the round cap (#277): `wait` for a PM/owner, or `auto` continue. */
@@ -137,6 +190,15 @@ export interface JobInput {
    * merges (#279). Once a PR exists its GitHub `baseRefName` wins.
    */
   base?: string;
+  /**
+   * Token budget for the whole job (#280; total tokens incl. cache, as on the dashboard). Overrides
+   * the runner's `tokenBudget`; 0 or null turns the budget off for this job.
+   */
+  tokenBudget?: number | null;
+  /** Scoped review mode (#280); default from runner settings when omitted. */
+  scopedReview?: boolean;
+  /** Where scoped review files out-of-scope findings (#280); default from runner settings. */
+  followUpTarget?: FollowUpTarget;
 }
 
 export interface TokenUsage {
@@ -227,6 +289,11 @@ export type JobContinueHistoryEntry = {
   model: string | null;
   /** Set when an interrupted pre-PR job re-ran its build stage instead of a fix round. */
   resumedStage?: "building" | "post_build_pr";
+  /** Set when this continue resumed a `budget_exceeded` pause (#280). */
+  resumedFromBudget?: "reviewing" | "fixing";
+  /** Set when this continue changed the token budget (#280). */
+  priorTokenBudget?: number | null;
+  newTokenBudget?: number | null;
 };
 
 export type JobEffectiveSnapshot = {
@@ -242,6 +309,9 @@ export type JobEffectiveSnapshot = {
   arenaImplement?: boolean;
   arenaCandidates?: number;
   arenaCandidateModels?: string[];
+  /** Snapshotted at job creation (#280). */
+  scopedReview?: boolean;
+  followUpTarget?: FollowUpTarget;
 };
 
 export interface JobRecord {
@@ -334,6 +404,18 @@ export interface JobRecord {
   roundHistory?: JobRoundSummary[];
   /** ISO time of the last persisted stage change (#277). */
   stageChangedAt?: string;
+  /** Resolved token budget (#280); null/0 = none. continue_job can raise it. */
+  tokenBudget?: number | null;
+  /** Tokens by stage kind (#280). */
+  tokensByStage?: JobStageTokens;
+  /** Per-round tokens by stage (#280), keyed by review round. */
+  roundTokens?: Record<string, { review?: TokenUsage; fix?: TokenUsage }>;
+  /** Log usage already attributed to a stage (#280); the next stage gets the rest. */
+  tokensAccounted?: TokenUsage;
+  /** Set while the job is paused at `budget_exceeded` (#280). */
+  budgetPause?: JobBudgetPause | null;
+  /** Out-of-scope findings filed by scoped review (#280). */
+  followUps?: JobFollowUp[];
 }
 
 export interface ContinueJobArgs {
@@ -342,6 +424,8 @@ export interface ContinueJobArgs {
   promptFile?: string;
   extraRounds?: number;
   model?: string;
+  /** New absolute token budget for the job (#280); 0 removes it. */
+  tokenBudget?: number;
 }
 
 export interface StartJobArgs {
@@ -377,6 +461,12 @@ export interface StartJobArgs {
   notify?: JobNotifyConfig | false;
   /** See {@link JobInput.checkpointPolicy} (#277). */
   checkpointPolicy?: Partial<CheckpointPolicy>;
+  /** See {@link JobInput.tokenBudget} (#280). */
+  tokenBudget?: number | null;
+  /** See {@link JobInput.scopedReview} (#280). */
+  scopedReview?: boolean;
+  /** See {@link JobInput.followUpTarget} (#280). */
+  followUpTarget?: FollowUpTarget;
   /** See {@link JobInput.base} (#279). */
   base?: string;
 }

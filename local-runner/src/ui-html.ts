@@ -245,6 +245,7 @@ export function runnerUiHtml(
       "failed",
       "stopped",
       "changes_remaining",
+      "budget_exceeded",
       "stuck",
       "interrupted",
     ]);
@@ -254,6 +255,7 @@ export function runnerUiHtml(
       "stuck",
       "interrupted",
       "changes_remaining",
+      "budget_exceeded",
       "stopped",
     ]);
     function jobIsMerged(j) {
@@ -424,13 +426,28 @@ export function runnerUiHtml(
       }
     }
 
-    function fmtTokens(u) {
-      if (!u) return "—";
-      const total = u.total ?? (u.input + u.output + (u.cacheRead||0) + (u.cacheWrite||0));
-      if (!total) return "—";
-      const compact = total >= 1000 ? (Math.round(total/100)/10) + "k" : String(total);
-      const detail = "in " + (u.input||0) + ", out " + (u.output||0);
-      return '<span title="' + detail + '">' + compact + "</span>";
+    function compactTokens(n) {
+      if (n >= 1000000) return (Math.round(n/100000)/10) + "M";
+      return n >= 1000 ? (Math.round(n/100)/10) + "k" : String(n);
+    }
+    // Total tokens (per-stage / per-round breakdown and budget in the tooltip, #280).
+    function fmtTokens(u, j) {
+      const budget = j && j.tokenBudget > 0 ? j.tokenBudget : 0;
+      const total = u ? (u.total ?? (u.input + u.output + (u.cacheRead||0) + (u.cacheWrite||0))) : 0;
+      if (!total && !budget) return "—";
+      let compact = total ? compactTokens(total) : "0";
+      if (budget) compact += " / " + compactTokens(budget);
+      const parts = [];
+      if (u) parts.push("in " + (u.input||0) + ", out " + (u.output||0) + ", cache read " + (u.cacheRead||0) + ", cache write " + (u.cacheWrite||0));
+      const st = j && j.tokensByStage;
+      if (st) parts.push("build " + compactTokens(st.build.total) + ", review " + compactTokens(st.review.total) + ", fix " + compactTokens(st.fix.total));
+      const rounds = (j && j.roundHistory) || [];
+      const perRound = rounds.filter((r) => r.tokens && r.tokens.total.total).map((r) => "r" + r.round + " " + compactTokens(r.tokens.total.total));
+      if (perRound.length) parts.push(perRound.join(", "));
+      if (budget) parts.push("budget " + budget);
+      const over = budget && total >= budget;
+      const cls = over ? ' class="text-amber-300"' : "";
+      return '<span' + cls + ' title="' + escapeAttr(parts.join(" · ")) + '">' + compact + "</span>";
     }
 
     function ticketAnchorAttrs(t) {
@@ -775,7 +792,7 @@ export function runnerUiHtml(
         fmtPrDraft(j),
         fmtStatus(j, j.ciStatus),
         j.model || "—",
-        fmtTokens(j.tokenUsage),
+        fmtTokens(j.tokenUsage, j),
         fmtUpdated(j.updatedAt),
         fmtActions(j),
       ];

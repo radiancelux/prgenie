@@ -5,6 +5,7 @@ import { ValidationError } from "./validation-error.js";
 /** Every job notify event (#277), in the order docs and the Setup page list them. */
 export const JOB_NOTIFY_EVENTS: readonly JobNotifyEvent[] = [
   "changes_remaining",
+  "budget_exceeded",
   "failed",
   "stuck",
   "interrupted",
@@ -18,7 +19,15 @@ export type WebhookSettings = {
   secret: string | null;
   headers: Record<string, string>;
   events: JobNotifyEvent[];
+  /**
+   * Event list schema (#280). Lists saved before `budget_exceeded` existed (no schema) get it
+   * added when they include `changes_remaining`, so budget pauses reach the same receiver.
+   */
+  eventsSchema?: number;
 };
+
+/** Current {@link WebhookSettings.eventsSchema}. */
+export const WEBHOOK_EVENTS_SCHEMA = 2;
 
 export type WebhookSettingsPublic = {
   url: string | null;
@@ -33,6 +42,7 @@ export const DEFAULT_WEBHOOK_SETTINGS: WebhookSettings = {
   secret: null,
   headers: {},
   events: [...JOB_NOTIFY_EVENTS],
+  eventsSchema: WEBHOOK_EVENTS_SCHEMA,
 };
 
 export const NOTIFY_URL_MAX = 2048;
@@ -232,12 +242,26 @@ export function parseWebhookSettings(raw: unknown): WebhookSettings {
       null,
     ),
     headers: pick(() => (raw.headers ? validateNotifyHeaders(raw.headers, "h") : {}), {}),
-    events: pick(
-      () =>
-        raw.events === undefined ? [...JOB_NOTIFY_EVENTS] : validateNotifyEvents(raw.events, "e"),
-      [...JOB_NOTIFY_EVENTS],
+    events: upgradeWebhookEvents(
+      pick(
+        () =>
+          raw.events === undefined ? [...JOB_NOTIFY_EVENTS] : validateNotifyEvents(raw.events, "e"),
+        [...JOB_NOTIFY_EVENTS],
+      ),
+      raw.eventsSchema,
     ),
+    eventsSchema: WEBHOOK_EVENTS_SCHEMA,
   };
+}
+
+/** Pre-#280 lists that wanted round-cap checkpoints also get budget checkpoints. */
+export function upgradeWebhookEvents(events: JobNotifyEvent[], schema: unknown): JobNotifyEvent[] {
+  if (schema === WEBHOOK_EVENTS_SCHEMA) return events;
+  if (events.includes("changes_remaining") && !events.includes("budget_exceeded")) {
+    const i = events.indexOf("changes_remaining");
+    return [...events.slice(0, i + 1), "budget_exceeded", ...events.slice(i + 1)];
+  }
+  return events;
 }
 
 export function mergeWebhookSettings(
@@ -250,6 +274,7 @@ export function mergeWebhookSettings(
     secret: patch.secret !== undefined ? patch.secret : current.secret,
     headers: patch.headers !== undefined ? { ...(patch.headers ?? {}) } : { ...current.headers },
     events: patch.events !== undefined ? [...patch.events] : [...current.events],
+    eventsSchema: WEBHOOK_EVENTS_SCHEMA,
   };
 }
 

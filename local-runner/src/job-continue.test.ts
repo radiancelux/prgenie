@@ -94,7 +94,8 @@ describe("prepareJobContinue", () => {
         { id: job.id, prompt: "do more", extraRounds: 1 },
         { isRunning: () => false },
       );
-      assert.equal(result.job.stage, "fixing");
+      // A budget pause resumes where it paused (#280); seeded without one, that is the review.
+      assert.equal(result.job.stage, stage === "budget_exceeded" ? "reviewing" : "fixing");
       assert.equal(result.job.maxRounds, 4);
       assert.equal(result.job.steerQueue[0], "do more");
       assert.equal(result.job.continueHistory?.length, 1);

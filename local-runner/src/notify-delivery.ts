@@ -4,6 +4,7 @@ import type { FetchFn } from "./resend.js";
 import { runnerCliVersion } from "./version.js";
 import type { JobNotifyEvent } from "./types.js";
 import type { CheckpointInfo } from "./job-checkpoint.js";
+import type { BudgetInfo, NotifyTokens } from "./token-budget.js";
 
 /** Webhook body (#277). Stable across retries; only headers change per attempt. */
 export type JobNotifyPayload = {
@@ -43,6 +44,13 @@ export type JobNotifyPayload = {
    * assessment, and the ready-to-use continue_job call.
    */
   checkpoint?: CheckpointInfo;
+  /**
+   * Budget checkpoint details (`budget_exceeded` only, #280): budget, usage by stage and round,
+   * a suggested raised budget and the ready-to-use continue_job call.
+   */
+  budget?: BudgetInfo;
+  /** Token usage so far (#280): totals, budget, by stage and per review round. */
+  tokens?: NotifyTokens;
   /** Reminder number (1, 2, …) when this re-notifies a checkpoint nobody continued. */
   reminder?: number;
 };

@@ -9,6 +9,7 @@
 import { git as defaultGit } from "./github.js";
 import { redactSecrets } from "./http-request.js";
 import type { JobRecord, JobRoundSummary } from "./types.js";
+import { roundTokensFor } from "./token-budget.js";
 
 export const FINDINGS_PER_ROUND_MAX = 15;
 export const FINDING_CHARS_MAX = 240;
@@ -172,6 +173,10 @@ export async function recordReviewRound(
     headSha: string | null;
     gitFn?: GitFn;
     nowIso?: string;
+    /** Scoped review (#280): in-scope findings replace the parsed bullets when given. */
+    findings?: string[];
+    followUps?: string[];
+    scopedApprove?: boolean;
   },
 ): Promise<JobRoundSummary> {
   const history = job.roundHistory ?? [];
@@ -188,11 +193,22 @@ export async function recordReviewRound(
     round: job.reviewRound,
     verdict: opts.verdict,
     at: opts.nowIso ?? new Date().toISOString(),
-    findings: opts.verdict === "CHANGES" ? extractFindings(opts.reviewerText) : [],
+    findings:
+      opts.verdict === "CHANGES"
+        ? opts.findings?.length
+          ? opts.findings.slice(0, FINDINGS_PER_ROUND_MAX)
+          : extractFindings(opts.reviewerText)
+        : [],
     filesChanged: files,
     ...(truncated ? { filesChangedTruncated: true } : {}),
     headSha: opts.headSha,
+    ...(opts.followUps?.length
+      ? { followUps: opts.followUps.slice(0, FINDINGS_PER_ROUND_MAX) }
+      : {}),
+    ...(opts.scopedApprove ? { scopedApprove: true } : {}),
   };
+  const tokens = roundTokensFor(job, entry.round);
+  if (tokens) entry.tokens = tokens;
   // A re-run of the same round (continue after a crash) replaces its earlier entry.
   const next = history.filter((r) => r.round !== entry.round);
   next.push(entry);

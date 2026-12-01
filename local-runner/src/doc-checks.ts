@@ -64,7 +64,14 @@ export function docChecksConfigFromSettings(settings: RunnerSettings): DocChecks
 }
 
 const DOC_ACTIVE_STAGES = new Set(["building", "reviewing", "fixing", "approved"]);
-const DOC_WATCH_STAGES = new Set(["approved", "changes_remaining", "stuck", "failed", "stopped"]);
+const DOC_WATCH_STAGES = new Set([
+  "approved",
+  "changes_remaining",
+  "budget_exceeded",
+  "stuck",
+  "failed",
+  "stopped",
+]);
 
 export function shouldPollDocChecks(job: JobRecord): boolean {
   if (!isDocsJob(job)) return false;

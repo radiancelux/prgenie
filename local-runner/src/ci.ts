@@ -376,7 +376,14 @@ export async function fetchPrCiStatus(
 
 const CI_ACTIVE_STAGES = new Set(["building", "reviewing", "fixing", "approved"]);
 
-const MERGE_WATCH_STAGES = new Set(["approved", "changes_remaining", "stuck", "failed", "stopped"]);
+const MERGE_WATCH_STAGES = new Set([
+  "approved",
+  "changes_remaining",
+  "budget_exceeded",
+  "stuck",
+  "failed",
+  "stopped",
+]);
 
 /** Settled merge-watch jobs (CI not pending) are re-checked at most this often (#236). */
 export const CI_SETTLED_POLL_MS = 15 * 60_000;
