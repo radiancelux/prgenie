@@ -51,6 +51,7 @@ import { cursorWorktreeDir } from "./paths.js";
 import { fetchPrViewInfo, readHeadSha } from "./draft-pr.js";
 import { runAgentWithWatchdog, type StageWatchdogOptions } from "./stage-watchdog.js";
 import { adoptRaisedWatchdog } from "./watchdog-extend.js";
+import { baseBranchName, baseBranchPromptSection, syncJobBase } from "./pr-base.js";
 import { isComputeJob } from "./job-type-watchdog.js";
 import { createProcessActivitySampler } from "./watchdog-process-activity.js";
 import { trackShellToolLine, type ShellToolTracker } from "./stream-json-log.js";
@@ -122,6 +123,8 @@ export type JobCallbacks = {
   prePushCiGate?: typeof runPrePushCiGate;
   /** Injectable per-job gh identity setup (tests). Defaults to {@link prepareJobGhIdentity}. */
   ghIdentity?: (config: RunnerConfig, job: JobRecord) => Promise<JobGhIdentitySetup>;
+  /** Test hook: resolve + fetch the PR base branch (#279). */
+  syncJobBase?: typeof syncJobBase;
 };
 
 type WatchdogTiming = Pick<StageWatchdogOptions, "now" | "tickMs" | "childGraceMs">;
@@ -240,6 +243,39 @@ function baseRefSettingsForJob(
   const snap = job.effectiveSnapshot;
   if (!snap) return settings;
   return { ...settings, defaultBaseBranch: snap.baseRef };
+}
+
+/**
+ * Re-read the PR's base branch (GitHub `baseRefName`, else `input.base`), fetch it, and record it on
+ * the job so merges, scoped CI and file lists use it instead of the repo default (#279). Returns the
+ * short base branch name, or null when none is known (callers keep the default base).
+ */
+async function syncBaseForRound(
+  config: RunnerConfig,
+  job: JobRecord,
+  control: JobControl,
+  wt: string,
+  callbacks: JobCallbacks | undefined,
+): Promise<string | null> {
+  const fn = callbacks?.syncJobBase ?? syncJobBase;
+  const synced = await fn(job, wt).catch(() => null);
+  if (!synced) return baseBranchName(job.prBaseRefName);
+  if (synced.previous) {
+    await runnerLog(
+      callbacks,
+      job,
+      `[runner] PR base changed ${synced.previous} → ${synced.branch}; diffing and merging against ${synced.ref}.`,
+    );
+  }
+  if (!job.dryRun && !synced.fetched) {
+    await runnerLog(
+      callbacks,
+      job,
+      `[runner] git fetch origin ${synced.branch} failed; using the local ${synced.ref}.`,
+    );
+  }
+  await persistJob(config, job, control);
+  return synced.branch;
 }
 
 async function runAgentStage(
@@ -496,6 +532,8 @@ export async function runFixStage(
   callbacks?: JobCallbacks,
 ): Promise<boolean> {
   await setStage(config, job, "fixing", control, callbacks);
+  const fixBase = await syncBaseForRound(config, job, control, wt, callbacks);
+  if (fixBase) baseSettings = baseRefSettingsForJob(job, settings);
   let mergeConflict: Extract<MergeOntoBaseResult, { status: "conflict" }> | null = null;
   if (!job.dryRun) {
     // On conflicts the merge stays in progress and goes to the fix agent instead of failing (#239).
@@ -521,9 +559,11 @@ export async function runFixStage(
   );
   const fixSteer = control.drainSteer();
   const prLabel = job.dryRun ? "(dry run — simulated PR)" : String(job.prUrl);
-  const conflictSection = mergeConflict
-    ? `\n\n${mergeConflictFixSection(mergeConflict.base, mergeConflict.files, mergeConflict.resumed)}`
-    : "";
+  const conflictSection =
+    (fixBase ? baseBranchPromptSection(fixBase, "fixing") : "") +
+    (mergeConflict
+      ? `\n\n${mergeConflictFixSection(mergeConflict.base, mergeConflict.files, mergeConflict.resumed)}`
+      : "");
   const fixFull = fixSteer
     ? `${fixPrompt}\n\nPR: ${prLabel}${conflictSection}\n\n--- steer ---\n${fixSteer}`
     : `${fixPrompt}\n\nPR: ${prLabel}${conflictSection}`;
@@ -747,7 +787,7 @@ async function runJobLoopInner(
       }
     }
     const settings = await loadSettings(config.dataDir);
-    const baseSettings = baseRefSettingsForJob(job, settings);
+    let baseSettings = baseRefSettingsForJob(job, settings);
     const driverEntry =
       findDriverEntry(settings, job.driverId) ?? findDriverEntry(settings, "cursor-agent");
     if (!driverEntry) {
@@ -803,6 +843,9 @@ async function runJobLoopInner(
         job.prUrl = existingPr.url;
         job.prNumber = existingPr.number;
         await persistJob(config, job, control);
+        if (await syncBaseForRound(config, job, control, wt, callbacks)) {
+          baseSettings = baseRefSettingsForJob(job, settings);
+        }
         emit(callbacks, job, { type: "pr", url: existingPr.url });
         callbacks?.onPrLinked?.(job.id);
       }
@@ -825,6 +868,10 @@ async function runJobLoopInner(
             job,
             callbacks,
           );
+        }
+        const inputBase = baseBranchName(job.input.base);
+        if (inputBase) {
+          prompt += `\n\nBase branch: \`${inputBase}\`. Open the PR against it (\`gh pr create --draft --base ${inputBase}\`) and diff with \`git diff origin/${inputBase}...HEAD\`.`;
         }
         const steer = control.drainSteer();
         const fullPrompt = steer ? `${prompt}\n\n--- steer ---\n${steer}` : prompt;
@@ -984,6 +1031,7 @@ async function runJobLoopInner(
             title: job.title || job.input.branch,
             repoSlug: job.repoSlug,
             prUrl: job.prUrl,
+            base: baseBranchName(job.input.base) ?? undefined,
           },
           { git: defaultGit, gh: defaultGh },
           {
@@ -1075,6 +1123,8 @@ async function runJobLoopInner(
 
       job.reviewRound += 1;
       await setStage(config, job, "reviewing", control, callbacks);
+      const reviewBase = await syncBaseForRound(config, job, control, wt, callbacks);
+      if (reviewBase) baseSettings = baseRefSettingsForJob(job, settings);
       const reviewBaselineCommentId =
         !job.dryRun && job.prNumber != null
           ? await fetchLatestPrCommentId(wt, job.prNumber)
@@ -1096,6 +1146,7 @@ async function runJobLoopInner(
       );
       const interrogate = interrogateReviewEnabled(job, settings);
       let reviewPrompt = reviewPromptRaw + reviewRoundSupplement(job.reviewRound);
+      if (reviewBase) reviewPrompt += baseBranchPromptSection(reviewBase, "reviewing");
       if (interrogate) reviewPrompt += INTERROGATE_PRIMARY_REVIEW_SUPPLEMENT;
       const reviewSteer = control.drainSteer();
       const prLabel = job.dryRun ? "(dry run — simulated PR)" : String(job.prUrl);
