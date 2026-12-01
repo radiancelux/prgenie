@@ -113,7 +113,9 @@ export async function runPrePushCiGate(
     selection,
     override,
     onLog,
+    baseRef,
   });
+  const formatCommit = results.find((r) => r.formatCommit)?.formatCommit;
   const evidenceText = formatPrePushCiEvidence(results);
   await onLog?.(evidenceText);
 
@@ -124,12 +126,19 @@ export async function runPrePushCiGate(
     return environmentSkip(reason, results, evidenceText);
   }
   if (failed) {
+    const fmtNote =
+      failed.name === "format:check" && failed.autoFixed
+        ? `; still failing after the runner's formatting commit ${failed.formatCommit?.slice(0, 7) ?? ""}`.trimEnd()
+        : failed.name === "format:check" && /auto-fix did not apply/.test(failed.excerpt)
+          ? `; ${failed.excerpt.split("\n")[0]}`
+          : "";
     return {
       ok: false,
       results,
       evidenceText,
-      error: `pre-push CI failed: ${failed.name} (exit ${failed.exitCode})`,
+      ...(formatCommit ? { formatCommit } : {}),
+      error: `pre-push CI failed: ${failed.name} (exit ${failed.exitCode})${fmtNote}`,
     };
   }
-  return { ok: true, results, evidenceText };
+  return { ok: true, results, evidenceText, ...(formatCommit ? { formatCommit } : {}) };
 }

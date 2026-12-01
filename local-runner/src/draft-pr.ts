@@ -27,6 +27,8 @@ export type DraftReadyState = {
   docsJob?: boolean;
   /** Earlier failed promotion attempts (bounded retry). */
   promoteAttempts?: number;
+  /** Head SHA the CI status describes (#290); a mismatch with the PR head blocks promotion. */
+  ciHeadSha?: string | null;
 };
 
 /** Pure decision for unit tests — when to run \`gh pr ready\`. */
@@ -52,6 +54,9 @@ export function decideDraftReadyPromotion(state: DraftReadyState): DraftReadyDec
     return { action: "none" };
   }
   if (state.approveHeadSha !== state.currentHeadSha) {
+    return { action: "none" };
+  }
+  if (state.ciHeadSha && state.ciHeadSha !== state.currentHeadSha) {
     return { action: "none" };
   }
   if ((state.promoteAttempts ?? 0) >= MAX_READY_PROMOTE_ATTEMPTS) {
@@ -157,6 +162,7 @@ export async function syncDraftReadyForJob(
     readyPromotedAt: job.readyPromotedAt,
     docsJob: isDocsJob(job),
     promoteAttempts: job.readyPromoteAttempts ?? 0,
+    ciHeadSha: job.ciStatus?.headSha ?? null,
   });
 
   if (decision.action === "already_ready" && !job.readyPromotedAt) {

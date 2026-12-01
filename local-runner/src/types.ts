@@ -248,6 +248,8 @@ export interface CiStatusInfo {
   reason?: string;
   /** Origin `origin pr checks` when reachable; otherwise GitHub Actions rollup via `gh`. */
   source: "origin" | "github" | "doc-checks";
+  /** PR head commit this status describes (#290); a new pushed head makes it stale. */
+  headSha?: string | null;
   /** Structured markdownlint findings (docs jobs / doc-checks source). */
   findings?: DocLintFinding[];
   /** True when more than {@link DOC_LINT_FINDINGS_CAP} findings were emitted by the linter. */
@@ -373,6 +375,9 @@ export interface JobRecord {
   readyPromotedAt: string | null;
   /** Failed draft→ready attempts; promotion stops after MAX_READY_PROMOTE_ATTEMPTS (#286). */
   readyPromoteAttempts?: number;
+  /** Last head SHA the runner saw pushed for this job, and when (#290). */
+  pushedHeadSha?: string | null;
+  pushedAt?: string | null;
   linearIssue: string | null;
   /** Primary ticket; `ticketUrls` lists every ticket (primary first) when the job covers several. */
   ticketUrl: string | null;

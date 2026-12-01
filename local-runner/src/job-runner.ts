@@ -96,7 +96,8 @@ import {
   isTransientPrEnsureError,
 } from "./job-pr-policy.js";
 import { diagnosePrSetupIssues, enrichNoPrGuardMessage } from "./job-preflight.js";
-import { ensureDraftPrAfterBuild } from "./post-build-pr.js";
+import { ensureDraftPrAfterBuild, pushBranch } from "./post-build-pr.js";
+import { markCiPendingForPushedHead } from "./ci-head.js";
 import { git as defaultGit, gh as defaultGh } from "./github.js";
 import { maybeCleanupJobWorktree } from "./worktree-cleanup.js";
 import { readStagePromptFile, type PromptFileBases } from "./prompt-file.js";
@@ -483,13 +484,46 @@ async function runPrePushGateOrFail(
       `[runner] warning: pre-push CI could not run here (${gate.environmentError}); pushing anyway, GitHub CI still gates the PR.`,
     );
   }
-  if (gate.skipped) return true;
-  if (!gate.ok) {
+  if (!gate.ok && !gate.skipped) {
     job.error = gate.error ?? "pre-push CI failed";
     await setStage(config, job, "failed", control, callbacks);
     return false;
   }
+  if (gate.formatCommit && stage === "fixing" && !job.dryRun) {
+    // The fix agent already pushed; push the gate's formatting commit too, or review stops on an
+    // unpushed branch (#290). Build pushes in post-build, which picks the commit up.
+    const pushed = await pushBranch(wt, job.input.branch, defaultGit);
+    if (!pushed.ok) {
+      job.error = `pre-push CI: could not push the formatting commit ${gate.formatCommit.slice(0, 7)}: ${pushed.error}`;
+      await setStage(config, job, "failed", control, callbacks);
+      return false;
+    }
+    await runnerLog(
+      callbacks,
+      job,
+      `[runner] pre-push CI: pushed formatting commit ${gate.formatCommit.slice(0, 7)}`,
+    );
+    await noteJobPushedHead(config, job, control, wt);
+  }
   return true;
+}
+
+/**
+ * The job's branch now has `wt`'s HEAD on origin: drop the CI status recorded for an older head
+ * and mark it pending for this one, so the watcher polls on its next tick (#290).
+ */
+async function noteJobPushedHead(
+  config: RunnerConfig,
+  job: JobRecord,
+  control: JobControl,
+  wt: string,
+): Promise<void> {
+  if (job.dryRun) return;
+  const head = await defaultGit(wt, ["rev-parse", "HEAD"]).catch(() => null);
+  if (!head || head.code !== 0) return;
+  if (markCiPendingForPushedHead(job, head.stdout.trim())) {
+    await persistJob(config, job, control).catch(() => undefined);
+  }
 }
 
 async function acceptProveEvidenceOrFail(
@@ -736,7 +770,10 @@ async function ensurePushedBeforeReview(
     return false;
   }
   const sync = await isBranchSyncedWithOrigin(wt, job.input.branch);
-  if (sync.ok) return true;
+  if (sync.ok) {
+    await noteJobPushedHead(config, job, control, wt);
+    return true;
+  }
   const prefix = /missing|diverged|force-push/i.test(sync.reason)
     ? sync.reason
     : `Branch not pushed to origin before review: ${sync.reason}`;
@@ -1129,6 +1166,7 @@ async function runJobLoopInner(
         await persistJob(config, job, control);
         if (ensured.ok) {
           pr = ensured.pr;
+          await noteJobPushedHead(config, job, control, wt);
           await postBuildLog(`opened or adopted draft PR after build: ${pr.url}`);
         } else {
           ensurePrError = ensured.error;

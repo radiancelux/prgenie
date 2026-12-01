@@ -13,6 +13,42 @@ import { childProcessSpawnOptions } from "../spawn-options.js";
 import { jobProcessEnv } from "../job-env.js";
 import { binaryOnPath, escalatingKill } from "./driver-types.js";
 import { WATCHDOG_CHILD_GRACE_MS } from "../runner-policy.js";
+import { agentTreeSpawn, reapAgentTree, trackAgentGroup } from "../agent-proc-tree.js";
+
+/**
+ * Stop the agent's leftover process tree once the root agent exits (#290); resolves with a log line
+ * when anything was left behind.
+ */
+function reapOnExit(
+  child: ChildProcess,
+  tree: ReturnType<typeof agentTreeSpawn>,
+  appendLog: (text: string) => Promise<void>,
+): Promise<void> {
+  const pid = child.pid ?? null;
+  const untrack = trackAgentGroup(tree.detached ? pid : null);
+  return new Promise<void>((resolve) => {
+    // A spawn failure emits "error" and may never emit "exit".
+    child.once("error", () => {
+      untrack();
+      resolve();
+    });
+    child.once("exit", () => {
+      void reapAgentTree(pid, tree)
+        .then(async (n) => {
+          if (n > 0) {
+            await appendLog(
+              `[runner] agent stage ended: stopped ${n} leftover agent process(es) (#290)\n`,
+            );
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          untrack();
+          resolve();
+        });
+    });
+  });
+}
 import {
   promptIncludesProveItWorksSection,
   STUB_PROVE_EVIDENCE_OUTPUT,
@@ -36,15 +72,18 @@ async function runSpawnedCli(
 
   const result = new Promise<AgentDriverRunResult>((resolve, reject) => {
     const stdinMode = stdinText !== undefined ? "pipe" : "ignore";
+    const tree = agentTreeSpawn();
     child = spawn(
       binary,
       args,
       childProcessSpawnOptions({
         cwd: opts.cwd,
-        env: jobProcessEnv(),
+        env: { ...jobProcessEnv(), ...tree.env },
         stdio: [stdinMode, "pipe", "pipe"],
+        detached: tree.detached,
       }),
     );
+    const reaped = reapOnExit(child, tree, hooks.appendLog);
     if (stdinText !== undefined && child.stdin) {
       child.stdin.write(stdinText, "utf8");
       child.stdin.end();
@@ -88,6 +127,7 @@ async function runSpawnedCli(
     child.on("close", async (code) => {
       opts.signal?.removeEventListener("abort", onAbort);
       child = null;
+      await reaped;
       if (outputFormat === "text") {
         await hooks.appendLog(output);
         hooks.onLine(output);
@@ -218,15 +258,18 @@ export const localModelDriver: AgentDriver = {
     const handle = escalatingKill(() => child, WATCHDOG_CHILD_GRACE_MS);
 
     const result = new Promise<AgentDriverRunResult>((resolve, reject) => {
+      const tree = agentTreeSpawn();
       child = spawn(
         binary,
         args,
         childProcessSpawnOptions({
           cwd: opts.cwd,
-          env,
+          env: { ...env, ...tree.env },
           stdio: ["ignore", "pipe", "pipe"],
+          detached: tree.detached,
         }),
       );
+      const reaped = reapOnExit(child, tree, hooks.appendLog);
       const onAbort = () => handle.kill();
       opts.signal?.addEventListener("abort", onAbort, { once: true });
       let output = "";
@@ -245,9 +288,10 @@ export const localModelDriver: AgentDriver = {
         opts.signal?.removeEventListener("abort", onAbort);
         reject(err);
       });
-      child.on("close", (code) => {
+      child.on("close", async (code) => {
         opts.signal?.removeEventListener("abort", onAbort);
         child = null;
+        await reaped;
         resolve({ code: code ?? 1, output });
       });
     });
