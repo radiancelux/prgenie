@@ -1,3 +1,3 @@
 # Local-mode retest
 
-STATUS: pending
+STATUS: fixed
