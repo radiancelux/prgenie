@@ -13,11 +13,15 @@ import {
   isGhWriteCommand,
   localFixSection,
   localizeReviewPrompt,
+  localizeWorkPrompt,
   LOCAL_REVIEW_SUPPLEMENT,
+  LOCAL_WORK_SUPPLEMENT,
   notifyLocalReview,
   reviewOutputFor,
 } from "./local-review.js";
-import { DEFAULT_REVIEW_PROMPT } from "./prompts.js";
+import { DEFAULT_FIX_PROMPT, DEFAULT_IMPLEMENT_PROMPT, DEFAULT_REVIEW_PROMPT } from "./prompts.js";
+import { CODE_ARCHITECT_PLAN_SECTION } from "./architect-plan.js";
+import { CODE_PROVE_IT_WORKS_SECTION } from "./prove-it-works.js";
 import { DOCS_REVIEW_PROMPT } from "./docs-prompts.js";
 import { INTERROGATE_PRIMARY_REVIEW_SUPPLEMENT } from "./interrogate-review.js";
 import { normalizeStartJobArgs, parseSettingsPatch } from "./settings-validation.js";
@@ -44,6 +48,7 @@ const CASES: Array<[string[], boolean]> = [
   [["api", "--method=PATCH", "repos/o/r/pulls/7"], true],
   [["api", "repos/o/r/issues/7/comments", "-f", "body=x"], true],
   [["api", "graphql", "-f", "query=mutation{}"], true],
+  [["pr", "create", "--draft", "--title", "t"], false],
   [["pr", "view", "7", "--json", "files"], false],
   [["pr", "diff", "7"], false],
   [["pr", "checks", "7"], false],
@@ -120,6 +125,30 @@ describe("local review prompts + state", () => {
     // Custom prompts keep their text but still get the override.
     const custom = localizeReviewPrompt("Review it and run gh pr comment with your verdict.");
     assert.match(custom, /This overrides any instruction above to post a comment/);
+  });
+
+  it("rewrites fix/implement evidence-on-PR instructions and forbids comments", () => {
+    for (const base of [DEFAULT_FIX_PROMPT, DEFAULT_IMPLEMENT_PROMPT]) {
+      const p = localizeWorkPrompt(base);
+      assert.doesNotMatch(p, /add the same evidence to the PR body or a PR comment/);
+      assert.match(p, /Put that evidence only in your final message/);
+      assert.match(p, /do NOT write anything to GitHub except commits/);
+      assert.ok(p.includes(LOCAL_WORK_SUPPLEMENT.trim()));
+    }
+    const plan = localizeWorkPrompt(
+      CODE_ARCHITECT_PLAN_SECTION + "\n" + CODE_PROVE_IT_WORKS_SECTION,
+    );
+    assert.doesNotMatch(plan, /paste the same section into the PR body/);
+    assert.match(plan, /Put that section only in your final message/);
+    const custom = localizeWorkPrompt("After the fix, run gh pr comment with a summary.");
+    assert.match(
+      custom,
+      /This overrides any instruction above to add evidence or a summary to the PR body or a PR comment/,
+    );
+    assert.equal(
+      localizeWorkPrompt(localizeWorkPrompt(DEFAULT_FIX_PROMPT)),
+      localizeWorkPrompt(DEFAULT_FIX_PROMPT),
+    );
   });
 
   it("caps feedback from the end (the verdict line survives) and redacts", () => {
@@ -280,14 +309,20 @@ describe("local review in the job loop", () => {
     assert.doesNotMatch(review1, /Post exactly ONE GitHub issue comment/);
     assert.match(fix1, /review feedback \(round 1, local review mode/);
     assert.match(fix1, /parser drops last line/);
+    assert.match(fix1, /do NOT write anything to GitHub except commits/);
+    assert.doesNotMatch(fix1, /add the same evidence to the PR body or a PR comment/);
     assert.match(review2, /previous review \(round 1, CHANGES; local only\)/);
     assert.equal(job.roundHistory![0].feedback, REVIEW_TEXT);
+    assert.ok(job.roundHistory![0].fixSummary);
     if (process.platform !== "win32" && (await findRealGh())) {
-      // Only the review stages get the shim first on PATH.
-      assert.doesNotMatch(runner.paths[0], /gh-guard/);
-      assert.equal(runner.paths[1].split(path.delimiter)[0], path.join(dataDir, "gh-guard"));
-      assert.doesNotMatch(runner.paths[2], /gh-guard/);
-      assert.match(runner.paths[3], /gh-guard/);
+      // Every agent stage (build, review, fix, review) gets the shim first on PATH (#294).
+      for (const i of [0, 1, 2, 3]) {
+        assert.equal(
+          runner.paths[i].split(path.delimiter)[0],
+          path.join(dataDir, "gh-guard"),
+          `stage ${i} missing gh-guard`,
+        );
+      }
     }
   });
 });
