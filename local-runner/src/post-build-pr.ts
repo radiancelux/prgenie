@@ -112,6 +112,8 @@ async function resolveDefaultBaseBranch(cwd: string, gh: GitGh["gh"]): Promise<s
 export type CreateDraftPrOptions = {
   repoSlug?: string | null;
   prUrl?: string | null;
+  /** PR base branch (job `input.base`, #279); default: the repo's default branch. */
+  base?: string | null;
 };
 
 export async function createDraftPr(
@@ -125,7 +127,7 @@ export async function createDraftPr(
   const existing = await restFindOpenPrForBranch(cwd, branch, repoSlug, gh);
   if (existing) return { ok: true, pr: existing };
 
-  const base = await resolveDefaultBaseBranch(cwd, gh);
+  const base = options.base?.trim() || (await resolveDefaultBaseBranch(cwd, gh));
   const created = await restCreateDraftPull(cwd, branch, title, base, repoSlug, gh);
   if (created.ok) return created;
 
@@ -144,6 +146,7 @@ export type EnsureDraftPrInput = {
   title: string;
   repoSlug?: string | null;
   prUrl?: string | null;
+  base?: string | null;
 };
 
 /**
@@ -169,6 +172,7 @@ export async function ensureDraftPrAfterBuild(
   return createDraftPr(input.cwd, input.branch, commitMsg, gh, {
     repoSlug: input.repoSlug,
     prUrl: input.prUrl,
+    base: input.base,
   });
 }
 

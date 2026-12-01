@@ -1,3 +1,4 @@
+import { remoteBaseRef } from "./base-branch.js";
 import { access, mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { resolveTokenBudget } from "./token-budget.js";
 import { randomUUID } from "node:crypto";
@@ -468,6 +469,7 @@ export async function createJob(
     ...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}),
     ...(args.scopedReview !== undefined ? { scopedReview: args.scopedReview } : {}),
     ...(args.followUpTarget ? { followUpTarget: args.followUpTarget } : {}),
+    ...(args.base ? { base: args.base } : {}),
   };
   const scopedReview =
     args.scopedReview !== undefined ? args.scopedReview : settings.scopedReview.enabled;
@@ -508,7 +510,7 @@ export async function createJob(
           fix: stageResolved.fix,
           challenger: stageResolved.challenger,
         },
-        baseRef: settings.defaultBaseBranch,
+        baseRef: args.base ? remoteBaseRef(args.base) : settings.defaultBaseBranch,
         watchdogInactivityMs: wd.inactivityMs,
         watchdogStageCapMs: wd.stageCapMs,
         watchdogRecoveryAttempts: wd.recoveryAttempts,

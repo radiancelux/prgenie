@@ -1,3 +1,4 @@
+import { baseBranchName } from "./base-branch.js";
 import {
   ARENA_CANDIDATES_MAX,
   ARENA_CANDIDATES_MIN,
@@ -285,6 +286,12 @@ export function normalizeStartJobArgs(
   const title = optionalString(raw, "title");
   const dryRun = optionalBoolean(raw, "dryRun");
   const expectPr = optionalBoolean(raw, "expectPr");
+  const baseRaw = optionalString(raw, "base");
+  let base: string | undefined;
+  if (baseRaw?.trim()) {
+    base = baseBranchName(baseRaw) ?? undefined;
+    if (!base) throw new ValidationError("base must be a branch name (e.g. develop)");
+  }
   const interrogateReview = optionalBoolean(raw, "interrogateReview");
   const arenaImplement = optionalBoolean(raw, "arenaImplement");
   const arenaCandidatesRaw = raw.arenaCandidates;
@@ -367,6 +374,7 @@ export function normalizeStartJobArgs(
   if (followUpTarget) args.followUpTarget = followUpTarget;
   if (expectPr === false) args.expectPr = false;
   else if (expectPr === true) args.expectPr = true;
+  if (base) args.base = base;
   if (interrogateReview === true) args.interrogateReview = true;
   else if (interrogateReview === false) args.interrogateReview = false;
   if (arenaImplement === true) args.arenaImplement = true;

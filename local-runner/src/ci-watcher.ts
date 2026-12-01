@@ -90,7 +90,7 @@ export class CiWatcher {
       if (isDocsJob(job)) {
         const settings = await loadSettings(this.config.dataDir);
         const docConfig = docChecksConfigFromSettings(settings);
-        const next = await fetchDocChecksStatus(cwd, docConfig);
+        const next = await fetchDocChecksStatus(cwd, docConfig, job.baseRef);
         const prev = JSON.stringify(job.ciStatus);
         job.ciStatus = { ...next, checkedAt: new Date().toISOString() };
         changed = JSON.stringify(job.ciStatus) !== prev;

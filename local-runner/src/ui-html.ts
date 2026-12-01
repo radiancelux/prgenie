@@ -356,7 +356,10 @@ export function runnerUiHtml(
         return '<span class="text-zinc-500" title="Dry run — no GitHub PR">Simulated</span>';
       }
       if (!j.prUrl) return "—";
-      return '<a class="text-sky-400" href="' + j.prUrl + '" target="_blank" rel="noopener">PR</a>';
+      const link = '<a class="text-sky-400" href="' + j.prUrl + '" target="_blank" rel="noopener">PR</a>';
+      // #279: show the PR's base branch (what diffs and merges use).
+      if (!j.prBaseRefName) return link;
+      return link + ' <span class="text-xs text-zinc-400" title="Base branch">→ ' + escapeAttr(j.prBaseRefName) + "</span>";
     }
 
     function fmtPreflightWarnings(j) {

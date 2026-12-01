@@ -45,6 +45,8 @@ type RestPull = {
   mergeable?: boolean | null;
   mergeable_state?: string;
   head?: { sha?: string };
+  /** Branch the PR merges into (#279). */
+  base?: { ref?: string };
 };
 
 function parsePullInfo(row: RestPull): PrInfo | null {

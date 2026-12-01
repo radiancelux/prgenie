@@ -113,6 +113,11 @@ export const RUNNER_MCP_TOOLS = [
           description:
             "Dashboard agent row label (optional; derived from Linear slug, prompt # heading, or branch)",
         },
+        base: {
+          type: "string",
+          description:
+            "Base branch for a new branch with no PR yet (e.g. develop). Diffs, merges and scoped CI use it; once a PR exists its GitHub base (baseRefName) wins and is re-read every round. Default: runner default base.",
+        },
         expectPr: {
           type: "boolean",
           description:
