@@ -15,6 +15,7 @@ import { setJobError } from "./job-error.js";
 import { listJobs, loadJob, patchJob } from "./store.js";
 import { loadSettings } from "./settings.js";
 import { maybeCleanupJobWorktree } from "./worktree-cleanup.js";
+import { withJobGhIdentity, type RepoGhIdentityDeps } from "./job-gh-context.js";
 
 const CI_POLL_MS = 60_000;
 /** Below this many REST core calls left, only urgent jobs are polled (#236). */
@@ -50,6 +51,8 @@ export type CiWatcherDeps = {
   cleanupWorktree?: typeof maybeCleanupJobWorktree;
   fetchCoreRemaining?: (cwd: string | null) => Promise<number | null>;
   now?: () => number;
+  /** Identity resolution hooks (tests); every per-job poll runs as the job's gh account (#286). */
+  ghIdentity?: RepoGhIdentityDeps;
 };
 
 export class CiWatcher {
@@ -80,7 +83,12 @@ export class CiWatcher {
     await this.refreshJob(job);
   }
 
+  /** CI/doc-check poll, draft→ready and cleanup for one job, as the job's gh account (#286). */
   private async refreshJob(job: JobRecord): Promise<void> {
+    await withJobGhIdentity(this.config, job, () => this.refreshJobAs(job), this.deps.ghIdentity);
+  }
+
+  private async refreshJobAs(job: JobRecord): Promise<void> {
     const fetchCi = this.deps.fetchPrCiStatus ?? fetchPrCiStatus;
     const syncDraft = this.deps.syncDraftReadyForJob ?? syncDraftReadyForJob;
     const cleanup = this.deps.cleanupWorktree ?? maybeCleanupJobWorktree;
@@ -106,7 +114,11 @@ export class CiWatcher {
         changed = JSON.stringify(job.ciStatus) !== prev;
       }
 
-      const before = { prIsDraft: job.prIsDraft, readyPromotedAt: job.readyPromotedAt };
+      const before = {
+        prIsDraft: job.prIsDraft,
+        readyPromotedAt: job.readyPromotedAt,
+        readyPromoteAttempts: job.readyPromoteAttempts,
+      };
       const draft = await syncDraft(job, cwd);
       if (draft.changed) {
         job = draft.job;
@@ -114,11 +126,14 @@ export class CiWatcher {
       }
 
       if (changed) {
-        const { ciStatus, prIsDraft, readyPromotedAt } = job;
+        const { ciStatus, prIsDraft, readyPromotedAt, readyPromoteAttempts } = job;
         const fresh = await patchJob(this.config.dataDir, job.id, (live) => {
           live.ciStatus = ciStatus;
           if (prIsDraft !== before.prIsDraft) live.prIsDraft = prIsDraft;
           if (readyPromotedAt !== before.readyPromotedAt) live.readyPromotedAt = readyPromotedAt;
+          if (readyPromoteAttempts !== before.readyPromoteAttempts) {
+            live.readyPromoteAttempts = readyPromoteAttempts;
+          }
           if (draft.errorNote) live.error = setJobError(live.error, draft.errorNote);
         });
         if (!fresh) return;
@@ -144,16 +159,29 @@ export class CiWatcher {
       if (shouldPollCi(job, nowMs) || shouldPollDocChecks(job)) {
         due.push(job);
       } else if (job.worktreePath) {
-        await cleanup(this.config, job, nowMs, (msg) => console.warn(`[ci-watcher] ${msg}`), {
-          skipMergeSync: true,
-        });
+        await withJobGhIdentity(
+          this.config,
+          job,
+          () =>
+            cleanup(this.config, job, nowMs, (msg) => console.warn(`[ci-watcher] ${msg}`), {
+              skipMergeSync: true,
+            }),
+          this.deps.ghIdentity,
+        );
       }
     }
 
     let coreRemaining: number | null = null;
     if (due.some((j) => !isCiPollUrgent(j))) {
       try {
-        coreRemaining = await readRemaining(resolveJobSpawnCwd(due[0]!));
+        // Read the quota of the account the polls below will use (the first due job's, #286).
+        const first = due[0]!;
+        coreRemaining = await withJobGhIdentity(
+          this.config,
+          first,
+          () => readRemaining(resolveJobSpawnCwd(first)),
+          this.deps.ghIdentity,
+        );
       } catch {
         coreRemaining = null;
       }

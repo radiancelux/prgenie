@@ -276,31 +276,6 @@ export function jobGhEnvOverlay(
   return overlay;
 }
 
-/**
- * Backstop: an agent that bypasses the private `GH_CONFIG_DIR` could still switch the global
- * active account. Restore the account that was active when the job started.
- */
-export async function restoreGlobalGhAccountIfChanged(
-  expected: string | null,
-  log: (line: string) => void | Promise<void>,
-  runGh: GhExec = defaultGhExec,
-): Promise<boolean> {
-  if (!expected) return false;
-  const now = await listGhAccounts(runGh);
-  if (!now.active || now.active === expected) return false;
-  if (!now.accounts.includes(expected)) return false;
-  const res = await runGh(
-    ["auth", "switch", "--hostname", "github.com", "-u", expected],
-    globalGhEnv(),
-  );
-  await log(
-    res.code === 0
-      ? `[runner] warning: global gh active account changed to ${now.active} during this job; restored ${expected} (#274)`
-      : `[runner] warning: global gh active account changed to ${now.active} during this job; could not restore ${expected}`,
-  );
-  return res.code === 0;
-}
-
 export const GH_ACCOUNT_PROMPT_RULE = `--- GitHub account (runner rule) ---
 This job is already authenticated to GitHub for this repo through GH_TOKEN. Never run \`gh auth switch\`, \`gh auth login\`, \`gh auth logout\`, or \`gh auth setup-git\`, and do not change GH_TOKEN, GITHUB_TOKEN, or GH_CONFIG_DIR. Other jobs run in parallel and share the machine's gh accounts. If a gh or git command fails with 404 or a permission error, say so in your final message instead of switching accounts.`;
 

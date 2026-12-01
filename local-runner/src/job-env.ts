@@ -11,7 +11,12 @@ export type JobEnvContext = {
   env: Readonly<Record<string, string>>;
   /** gh account the overlay authenticates as (display only; never a token). */
   ghAccount?: string;
-  /** Called after each agent stage (e.g. restore a global gh account an agent switched). */
+  /**
+   * Extra env for agent processes only (not the runner's own gh/git calls), e.g. the gh audit shim
+   * on PATH that records `gh auth switch` (#286).
+   */
+  agentEnv?: Readonly<Record<string, string>>;
+  /** Called after each agent stage (e.g. undo a global gh switch this job's agent made). */
   afterAgentStage?: () => Promise<void>;
 };
 

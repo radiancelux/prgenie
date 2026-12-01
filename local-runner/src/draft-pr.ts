@@ -2,7 +2,10 @@ import type { CiStatusInfo, JobRecord, JobStage } from "./types.js";
 import { isCiFinal } from "./ci.js";
 import { isDocsJob } from "./doc-checks.js";
 import { ghRaw, git } from "./github.js";
-import { resolveRepoSlug, restGetPull, restMarkPullReady } from "./github-rest.js";
+import { ghMarkPullReady, resolveRepoSlug, restGetPull } from "./github-rest.js";
+
+/** Failed draft→ready attempts before the runner stops retrying on later polls (#286). */
+export const MAX_READY_PROMOTE_ATTEMPTS = 5;
 
 export type PrViewInfo = {
   isDraft: boolean;
@@ -22,6 +25,8 @@ export type DraftReadyState = {
   isDraft: boolean | null;
   readyPromotedAt: string | null;
   docsJob?: boolean;
+  /** Earlier failed promotion attempts (bounded retry). */
+  promoteAttempts?: number;
 };
 
 /** Pure decision for unit tests — when to run \`gh pr ready\`. */
@@ -47,6 +52,9 @@ export function decideDraftReadyPromotion(state: DraftReadyState): DraftReadyDec
     return { action: "none" };
   }
   if (state.approveHeadSha !== state.currentHeadSha) {
+    return { action: "none" };
+  }
+  if ((state.promoteAttempts ?? 0) >= MAX_READY_PROMOTE_ATTEMPTS) {
     return { action: "none" };
   }
   return { action: "promote" };
@@ -91,7 +99,13 @@ export async function promotePrToReady(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   if (target.prNumber == null) return { ok: false, error: "no PR ref" };
   const slug = resolveRepoSlug(target.repoSlug ?? null, target.prUrl);
-  return restMarkPullReady(cwd, target.prNumber, slug, ghImpl);
+  const marked = await ghMarkPullReady(cwd, target.prNumber, slug, ghImpl);
+  if (!marked.ok) return marked;
+  // Trust GitHub, not the exit code: only a re-read showing draft=false counts as promoted.
+  const after = await fetchPrViewInfo(cwd, target, ghImpl);
+  if (!after) return { ok: false, error: "could not re-read the PR after gh pr ready" };
+  if (after.isDraft) return { ok: false, error: "PR is still a draft after gh pr ready" };
+  return { ok: true };
 }
 
 export type PromoteDeps = {
@@ -142,6 +156,7 @@ export async function syncDraftReadyForJob(
     isDraft: job.prIsDraft,
     readyPromotedAt: job.readyPromotedAt,
     docsJob: isDocsJob(job),
+    promoteAttempts: job.readyPromoteAttempts ?? 0,
   });
 
   if (decision.action === "already_ready" && !job.readyPromotedAt) {
@@ -165,8 +180,14 @@ export async function syncDraftReadyForJob(
       job.prIsDraft = false;
       changed = true;
     } else {
-      errorNote = `pr ready: ${result.error}`;
-      job.error = job.error ? `${job.error}; ${errorNote}` : errorNote;
+      const attempts = (job.readyPromoteAttempts ?? 0) + 1;
+      job.readyPromoteAttempts = attempts;
+      const retry =
+        attempts < MAX_READY_PROMOTE_ATTEMPTS
+          ? "will retry on a later poll"
+          : `giving up after ${attempts} attempts; run gh pr ready by hand`;
+      errorNote = `pr ready (attempt ${attempts}/${MAX_READY_PROMOTE_ATTEMPTS}, ${retry}): ${result.error}`;
+      console.warn(`[draft-pr] job ${job.id}: ${errorNote}`);
       changed = true;
     }
   }

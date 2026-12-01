@@ -1,5 +1,6 @@
 import { access } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { jobProcessEnv } from "./job-env.js";
 import { childProcessSpawnOptions } from "./spawn-options.js";
 import { promisify } from "node:util";
 import type { RunnerSettings } from "./settings.js";
@@ -48,7 +49,8 @@ async function defaultGhAuthStatus(): Promise<"ok" | "missing" | "not_logged_in"
     const { stdout, stderr } = await execFileAsync(
       "gh",
       ["auth", "status"],
-      childProcessSpawnOptions({ timeout: 15_000 }),
+      // The job's gh identity when one is active (#286); otherwise the global gh config.
+      childProcessSpawnOptions({ timeout: 15_000, env: jobProcessEnv() }),
     );
     const text = `${stdout}${stderr}`;
     if (/logged in to/i.test(text)) return "ok";

@@ -11,7 +11,6 @@ import {
   parseGhAuthStatus,
   prepareJobGhConfigDir,
   resolveGhIdentity,
-  restoreGlobalGhAccountIfChanged,
   withGhAccountPromptRule,
   type GhExec,
 } from "./gh-identity.js";
@@ -203,33 +202,6 @@ describe("job gh isolation (#274)", () => {
     const empty = await mkdtemp(path.join(os.tmpdir(), "gh-none-"));
     await prepareJobGhConfigDir(dataDir, "job2", { GH_CONFIG_DIR: empty });
     assert.deepEqual(await readdir(path.join(dataDir, "gh-config", "job2")), []);
-  });
-
-  it("restores the global active account only when an agent changed it", async () => {
-    const lines: string[] = [];
-    const calls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
-    const switched = STATUS.replace("Active account: true", "Active account: X").replace(
-      "Active account: false",
-      "Active account: true",
-    );
-    const changed = await restoreGlobalGhAccountIfChanged(
-      "radiancelux",
-      (l) => void lines.push(l),
-      fakeGh({ status: switched, access: {}, calls }),
-    );
-    assert.equal(changed, true);
-    const sw = calls.find((c) => c.args[1] === "switch");
-    assert.deepEqual(sw?.args.slice(-2), ["-u", "radiancelux"]);
-    assert.match(lines[0], /changed to ccc-radiancelux.*restored radiancelux/);
-
-    const calls2: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
-    const unchanged = await restoreGlobalGhAccountIfChanged(
-      "radiancelux",
-      () => undefined,
-      fakeGh({ access: {}, calls: calls2 }),
-    );
-    assert.equal(unchanged, false);
-    assert.ok(!calls2.some((c) => c.args[1] === "switch"));
   });
 
   it("appends the no-switch prompt rule once", () => {
