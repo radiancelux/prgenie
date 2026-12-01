@@ -16,6 +16,7 @@
   - Work outside the job loop that touches a job's repo (CI polling, archive, cleanup, continue, preflight) also uses the job's gh account.
   - `continue_job` reports the new and previous `tokenBudget`.
 - Runner: when the pre-push format check fails, the runner commits the formatting fix as its own commit and re-checks, instead of failing the job. CI status is tracked per commit, so a push shows "pending" for the new commit and is checked within about a minute. Background processes an agent leaves behind (for example language servers) are stopped when its stage ends (#291).
+- Runner: in local review mode the fix and other agent stages no longer write to the PR either. Only commits are pushed, plus opening or adopting the draft PR and marking it ready (#295).
 
 ## 0.1.10 — 2026-11-26
 

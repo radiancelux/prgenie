@@ -301,7 +301,7 @@ Example body (the genuine-flutter round-cap case):
   "dashboardUrl": "http://127.0.0.1:9473/?job=fbb21bc2",
   "occurredAt": "2026-11-30T20:37:05.466Z",
   "text": "PR Genie: Round cap reached with changes remaining — southline-tech/genuine-flutter feat/x (round 3/3). ...",
-  "runner": { "name": "prgenie-local-runner", "version": "0.1.10" },
+  "runner": { "name": "prgenie-local-runner", "version": "0.1.11" },
   "checkpoint": {
     "policy": "wait",
     "rounds": [
