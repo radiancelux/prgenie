@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { access } from "node:fs/promises";
 import { cursorAgentOnPath } from "../cursor-agent-cli.js";
-import type { DriverEntry } from "../settings.js";
+import type { DriverEntry, OpenAiCompatibleSettings } from "../settings.js";
 
 export interface AgentDriverRunOptions {
   cwd: string;
@@ -12,6 +12,7 @@ export interface AgentDriverRunOptions {
   outputFormat?: "stream-json" | "text";
   signal?: AbortSignal;
   driver: DriverEntry;
+  openAiCompatible?: OpenAiCompatibleSettings;
 }
 
 export interface AgentDriverRunResult {

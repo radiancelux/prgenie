@@ -2,7 +2,7 @@ import { appendFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import type { DriverEntry } from "./settings.js";
 import type { AgentDriverRunOptions, AgentDriverRunResult } from "./drivers/driver-types.js";
-import { getAgentDriver } from "./drivers/built-in.js";
+import { getAgentDriverForEntry } from "./drivers/built-in.js";
 
 export type { AgentDriverRunOptions, AgentDriverRunResult };
 
@@ -21,9 +21,11 @@ export class AgentRunner extends EventEmitter {
   }
 
   async run(opts: AgentRunOptions): Promise<AgentDriverRunResult> {
-    const driver = getAgentDriver(opts.driverId);
+    const driver = getAgentDriverForEntry(opts.driverEntry);
     if (!driver) {
-      throw new Error(`Unknown agent driver: ${opts.driverId}`);
+      throw new Error(
+        `No agent driver implementation for "${opts.driverId}" (kind ${opts.driverEntry.kind})`,
+      );
     }
 
     const hooks = {

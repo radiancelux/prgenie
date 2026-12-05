@@ -724,7 +724,7 @@ describe("PATCH /api/settings validation", () => {
 
 describe("start job validation parity (HTTP POST /api/jobs vs MCP start_job)", () => {
   const base = { branch: "feat/parity", promptFile: "/prompt.md", repoPath: "/repo" };
-  const DRIVER_MSG = /^driver must be a registered built-in id \(/;
+  const DRIVER_MSG = /^Unknown driver for job driver:/;
   const cases: Array<[string, Record<string, unknown>, string | RegExp]> = [
     ["empty payload", {}, "branch is required"],
     ["missing branch", { promptFile: "/prompt.md", repoPath: "/repo" }, "branch is required"],
@@ -752,7 +752,7 @@ describe("start job validation parity (HTTP POST /api/jobs vs MCP start_job)", (
       "maxRounds must be a finite number",
     ],
     ["unknown driver", { ...base, driver: "nope" }, DRIVER_MSG],
-    ["non-string driver", { ...base, driver: 5 }, DRIVER_MSG],
+    ["non-string driver", { ...base, driver: 5 }, "driver must be a string"],
     ["bad jobType", { ...base, jobType: "ops" }, "jobType must be one of: code, docs, compute"],
     ["bad profile", { ...base, profile: "ops" }, "profile must be one of: code, docs, compute"],
     [

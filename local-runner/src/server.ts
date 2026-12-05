@@ -11,6 +11,7 @@ import {
   toPublicNotifySettings,
 } from "./notify-settings.js";
 import { loadSettings, saveSettings, SettingsConflictError, toPublicSettings } from "./settings.js";
+import { runDriverTestConnection } from "./drivers-test-connection.js";
 import { ContinueJobError } from "./job-continue.js";
 import { handleTestNotify } from "./notify-http.js";
 import { SteerJobError } from "./job-steer.js";
@@ -446,6 +447,15 @@ export function startHttpServer(
         if (!payload || guard.started) return;
         const reply = await handleTestNotify(config, payload);
         guard.json(reply.status, reply.body as Record<string, unknown>);
+        return;
+      }
+
+      if (path === "/api/drivers/test-connection" && req.method === "POST") {
+        const payload = await readJsonObject(req, guard);
+        if (!payload || guard.started) return;
+        const settings = await loadSettings(config.dataDir);
+        const result = await runDriverTestConnection(settings, payload);
+        guard.json(result.ok ? 200 : 502, result);
         return;
       }
 

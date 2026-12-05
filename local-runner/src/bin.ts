@@ -22,6 +22,7 @@ import {
 import { unknownRunnerCommandMessage } from "./runner-cli-hints.js";
 import { runningViaNpx } from "./cli-invocation.js";
 import { formatRunnerDoctorReport, runRunnerDoctor } from "./runner-doctor.js";
+import { runDriverTestConnectionForDataDir } from "./drivers-test-connection.js";
 import { runJobWorker } from "./job-worker.js";
 import { runRunnerRestartCli } from "./runner-restart.js";
 import {
@@ -222,6 +223,31 @@ async function cmdInstallService(): Promise<void> {
   console.log(lines.join("\n"));
 }
 
+async function cmdTestConnection(): Promise<void> {
+  const config = await loadConfig(process.env, { command: "mcp" });
+  const argv = process.argv;
+  let driverId: string | undefined;
+  let endpoint: string | undefined;
+  let model: string | undefined;
+  for (let i = 3; i < argv.length; i += 1) {
+    if (argv[i] === "--driver" && argv[i + 1]) {
+      driverId = argv[++i];
+    } else if (argv[i] === "--endpoint" && argv[i + 1]) {
+      endpoint = argv[++i];
+    } else if (argv[i] === "--model" && argv[i + 1]) {
+      model = argv[++i];
+    }
+  }
+  const body: Record<string, unknown> = {};
+  if (driverId) body.driverId = driverId;
+  if (endpoint) body.endpoint = endpoint;
+  if (model) body.model = model;
+  const result = await runDriverTestConnectionForDataDir(config.dataDir, body);
+  // eslint-disable-next-line no-console
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exitCode = 1;
+}
+
 async function cmdPrune(): Promise<void> {
   const config = await loadConfig(process.env, { command: "mcp" });
   const jobs = await listJobs(config.dataDir, { includeArchived: true });
@@ -248,6 +274,7 @@ const KNOWN_COMMANDS = new Set([
   "job-worker",
   "restart",
   "install-service",
+  "test-connection",
 ]);
 
 function printUsage(): void {
@@ -265,6 +292,7 @@ Usage:
   prgenie job-worker <id>    Internal: detached job loop (do not call by hand)
   prgenie config --client cursor|vscode|claude-code|claude-desktop [--global|--npx]
   prgenie prune-worktrees
+  prgenie test-connection [--driver <id>] [--endpoint URL] [--model <id>]
 
 Options:
   --version, -v            Print version and exit
@@ -302,6 +330,7 @@ async function main(): Promise<void> {
   else if (cmd === "job-worker") await cmdJobWorker();
   else if (cmd === "restart") await cmdRunnerRestart();
   else if (cmd === "install-service") await cmdInstallService();
+  else if (cmd === "test-connection") await cmdTestConnection();
 }
 
 runCli(main);

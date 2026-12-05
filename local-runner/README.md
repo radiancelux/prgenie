@@ -6,6 +6,20 @@ Standalone **localhost** orchestrator for the implement → PR → review → fi
 
 See **`docs/drivers.md`** for the driver adapter contract and built-in drivers.
 
+### OpenAI-compatible local models (#299)
+
+Opt-in driver kind **`openai-compatible`** talks to any OpenAI-style HTTP server (llama.cpp **llama-server**, Ollama **`/v1`**, LM Studio, vLLM). It is **off by default** — `defaultDriver` stays `cursor-agent`.
+
+1. In **Setup**, configure the built-in `openai-compatible` entry (or add your own id with `kind: openai-compatible`) with a base URL. Examples (localhost only):
+   - llama-server: `http://127.0.0.1:8080/v1`
+   - Ollama: `http://127.0.0.1:11434/v1`
+   - LM Studio: `http://127.0.0.1:1234/v1`
+   - vLLM: `http://127.0.0.1:8000/v1`
+2. **Test connection** (Setup button, `POST /api/drivers/test-connection`, or `prgenie test-connection --driver openai-compatible`) probes `GET /v1/models` and a tiny chat completion.
+3. Set **`stageDrivers.review`** (Setup or `start_job`) to your driver id and pick a **model id** from the server (`GET /v1/models`). Build / fix / re-review keep the job cloud driver unless you route them too.
+
+**MVP:** first review pass only is the typical use; other stages stay on `cursor-agent` unless explicitly routed. **`onError: fallback`** (default) re-runs the failed stage on the job cloud driver. Local usage is logged as **`local: true`** / **$0** and **does not** count toward `tokenBudget`. Default **concurrency is 1** per endpoint; default **context limit** is **16384** tokens (conservative prompt estimate).
+
 ## Batch G lessons (cursor-agent)
 
 | Topic       | Behavior                                                                                                                                                                  |

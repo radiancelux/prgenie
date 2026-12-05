@@ -29,6 +29,7 @@ import { loadSettings, resolveDefaultDriverId, resolveDefaultMaxRounds } from ".
 import type { RunnerConfig } from "./config.js";
 import { mergeJobErrors } from "./job-error.js";
 import { resolveStageModelsForJob } from "./job-models.js";
+import { resolveStageDriversForJob } from "./job-drivers.js";
 import type { CiStatusInfo } from "./types.js";
 import { withStoreLock } from "./store-lock.js";
 import { adoptRaisedWatchdog } from "./watchdog-extend.js";
@@ -423,6 +424,17 @@ export async function createJob(
     id.slice(0, 8);
   const driverId =
     args.driver?.trim() || defaults.driverId?.trim() || resolveDefaultDriverId(settings);
+  const stageDriversResolved = resolveStageDriversForJob(
+    settings,
+    {
+      repoPath: target.repoPath,
+      branch: args.branch,
+      promptFile: promptFile || "",
+      driver: driverId,
+      stageDrivers: args.stageDrivers,
+    } as JobInput,
+    driverId,
+  );
   const stageResolved = resolveStageModelsForJob(
     defaults.config,
     settings,
@@ -446,6 +458,7 @@ export async function createJob(
     maxRounds: args.maxRounds,
     model: args.model,
     stageModels: args.stageModels,
+    stageDrivers: args.stageDrivers,
     driver: driverId,
     remote: target.remote ?? args.remote,
     ticketUrl: args.ticketUrl,
@@ -501,6 +514,13 @@ export async function createJob(
       fix: stageResolved.fix,
       challenger: stageResolved.challenger,
     },
+    stageDrivers: {
+      build: stageDriversResolved.build,
+      review: stageDriversResolved.review,
+      rereview: stageDriversResolved.rereview,
+      fix: stageDriversResolved.fix,
+      challenger: stageDriversResolved.challenger,
+    },
     effectiveSnapshot: (() => {
       const wd = resolveJobWatchdogSnapshot(jobType, settings, args.watchdog);
       return {
@@ -511,6 +531,13 @@ export async function createJob(
           rereview: stageResolved.rereview,
           fix: stageResolved.fix,
           challenger: stageResolved.challenger,
+        },
+        stageDrivers: {
+          build: stageDriversResolved.build,
+          review: stageDriversResolved.review,
+          rereview: stageDriversResolved.rereview,
+          fix: stageDriversResolved.fix,
+          challenger: stageDriversResolved.challenger,
         },
         baseRef: args.base ? remoteBaseRef(args.base) : settings.defaultBaseBranch,
         watchdogInactivityMs: wd.inactivityMs,
@@ -545,6 +572,7 @@ export async function createJob(
     ...(ticketUrls.length > 1 ? { ticketUrls } : {}),
     title,
     tokenUsage: null,
+    tokenUsageLocal: null,
     tokenBudget: resolveTokenBudget(args.tokenBudget, settings.tokenBudget),
     ciStatus: null,
     lastVerdict: null,

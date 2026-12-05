@@ -107,6 +107,31 @@ export function setupUiHtml(
       <input id="stageModelFix" class="min-w-0 max-w-full" placeholder="auto" />
     </label>
     <p class="meta field-error text-sm text-red-400" id="err-stageModelFix" hidden></p>
+    <h3 class="mt-3 text-sm font-medium">Per-stage default drivers</h3>
+    <p class="meta">Leave blank for the job default driver. Route <code>review</code> to an <code>openai-compatible</code> driver for a local first review (#299).</p>
+    <label class="block min-w-0">Review driver
+      <input id="stageDriverReview" class="min-w-0 max-w-full" placeholder="job default" />
+    </label>
+    <label class="block min-w-0">Build driver
+      <input id="stageDriverBuild" class="min-w-0 max-w-full" placeholder="job default" />
+    </label>
+    <label class="block min-w-0">Re-review driver
+      <input id="stageDriverRereview" class="min-w-0 max-w-full" placeholder="job default" />
+    </label>
+    <label class="block min-w-0">Fix driver
+      <input id="stageDriverFix" class="min-w-0 max-w-full" placeholder="job default" />
+    </label>
+    <h3 class="mt-3 text-sm font-medium">OpenAI-compatible local server</h3>
+    <p class="meta">Opt-in HTTP driver for llama-server, Ollama <code>/v1</code>, LM Studio, or vLLM. Example: <code>http://127.0.0.1:11434/v1</code>. Local tokens are $0 and excluded from token budgets.</p>
+    <label class="block min-w-0">On error
+      <select id="openAiOnError"><option value="fallback">Fallback to job cloud driver</option><option value="fail">Fail the stage</option></select>
+    </label>
+    <label class="block min-w-0">Max concurrent per endpoint
+      <input type="number" id="openAiMaxConcurrent" min="1" max="32" step="1" />
+    </label>
+    <label class="block min-w-0">Context limit (tokens)
+      <input type="number" id="openAiContextLimit" min="1024" step="1024" />
+    </label>
     <p class="meta" id="stageModelsEffective"></p>
     <h3 class="mt-3 text-sm font-medium">Watchdog (code / docs jobs)</h3>
     <label class="block min-w-0">Inactivity limit (ms)
@@ -392,7 +417,24 @@ export function setupUiHtml(
           <label>Binary<input class="drv-binary min-w-0 max-w-full" value="\${d.binary || ""}" /></label>
           <label>Endpoint<input class="drv-endpoint min-w-0 max-w-full" value="\${d.endpoint || ""}" /></label>
           <label>API key (optional)<input class="drv-key min-w-0 max-w-full" type="password" placeholder="\${d.hasApiKey ? d.apiKeyMasked || "••••" : "paste to set"}" autocomplete="off" /></label>
+          \${d.kind === "openai-compatible" ? '<button type="button" class="test-conn" style="width:auto;margin-top:0.35rem;">Test connection</button><pre class="test-conn-out meta" style="white-space:pre-wrap;"></pre>' : ""}
         </div>\`).join("");
+      el.querySelectorAll(".test-conn").forEach((btn) => {
+        btn.onclick = async () => {
+          const card = btn.closest(".driver-card");
+          const id = card?.dataset.id;
+          const out = card?.querySelector(".test-conn-out");
+          if (!id || !out) return;
+          out.textContent = "Testing…";
+          const res = await fetch("/api/drivers/test-connection", {
+            method: "POST",
+            headers: apiHeaders(),
+            body: JSON.stringify({ driverId: id }),
+          });
+          const data = await res.json().catch(() => ({}));
+          out.textContent = JSON.stringify(data, null, 2);
+        };
+      });
     }
 
     function renderRepoPresets(presets) {
@@ -436,6 +478,15 @@ export function setupUiHtml(
       document.getElementById("stageModelReview").value = stageInputValue(null, sm.review);
       document.getElementById("stageModelRereview").value = stageInputValue(null, sm.rereview);
       document.getElementById("stageModelFix").value = stageInputValue(null, sm.fix);
+      const sd = loaded.stageDrivers || {};
+      document.getElementById("stageDriverReview").value = stageInputValue(null, sd.review);
+      document.getElementById("stageDriverBuild").value = stageInputValue(null, sd.build);
+      document.getElementById("stageDriverRereview").value = stageInputValue(null, sd.rereview);
+      document.getElementById("stageDriverFix").value = stageInputValue(null, sd.fix);
+      const oa = loaded.openAiCompatible || {};
+      document.getElementById("openAiOnError").value = oa.onError === "fail" ? "fail" : "fallback";
+      document.getElementById("openAiMaxConcurrent").value = String(oa.maxConcurrent ?? 1);
+      document.getElementById("openAiContextLimit").value = String(oa.contextLimit ?? 16384);
       const w = loaded.watchdog || {};
       document.getElementById("watchdogInactivityMs").value = String(w.inactivityMs ?? "");
       document.getElementById("watchdogStageCapMs").value = String(w.stageCapMs ?? "");
@@ -567,6 +618,17 @@ export function setupUiHtml(
           review: stageVal("stageModelReview"),
           rereview: stageVal("stageModelRereview"),
           fix: stageVal("stageModelFix"),
+        },
+        stageDrivers: {
+          build: stageVal("stageDriverBuild"),
+          review: stageVal("stageDriverReview"),
+          rereview: stageVal("stageDriverRereview"),
+          fix: stageVal("stageDriverFix"),
+        },
+        openAiCompatible: {
+          onError: document.getElementById("openAiOnError").value === "fail" ? "fail" : "fallback",
+          maxConcurrent: Math.trunc(Number(document.getElementById("openAiMaxConcurrent").value)) || 1,
+          contextLimit: Math.trunc(Number(document.getElementById("openAiContextLimit").value)) || 16384,
         },
         watchdog: {
           inactivityMs: Math.trunc(Number(document.getElementById("watchdogInactivityMs").value)),

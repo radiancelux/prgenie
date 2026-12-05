@@ -5,7 +5,7 @@ import {
   BUILTIN_FIX_MODEL,
   BUILTIN_REREVIEW_MODEL,
 } from "./runner-policy.js";
-import type { RunnerSettings, StageModelDefaults } from "./settings.js";
+import type { DriverKind, RunnerSettings, StageModelDefaults } from "./settings.js";
 import { ValidationError } from "./validation-error.js";
 
 export type ResolvedStageModels = {
@@ -22,11 +22,15 @@ export type ResolvedStageModelsWithSources = ResolvedStageModels & {
   sources: Record<keyof ResolvedStageModels, ModelSource>;
 };
 
-/** Only cursor-agent resolves the `auto` model id; claude/ollama would receive it literally. */
-const AUTO_SUPPORTED_DRIVERS = new Set(["cursor-agent"]);
+/** Only cursor-agent resolves the `auto` model id; other drivers would receive it literally. */
+const AUTO_SUPPORTED_KINDS = new Set<DriverKind>(["cursor-agent"]);
+
+export function driverSupportsAutoForKind(kind: DriverKind): boolean {
+  return AUTO_SUPPORTED_KINDS.has(kind);
+}
 
 export function driverSupportsAuto(driverId: string): boolean {
-  return AUTO_SUPPORTED_DRIVERS.has(driverId.trim());
+  return driverId.trim() === "cursor-agent";
 }
 
 export function normalizeStageModels(
