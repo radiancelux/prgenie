@@ -23,9 +23,11 @@ import type {
   DriverEntry,
   NotifyEventSettings,
   SettingsPatch,
+  StageDriverDefaults,
   StageModelDefaults,
 } from "./settings.js";
-import { listBuiltInDriverIds } from "./drivers/built-in.js";
+import { driverKindHasImplementation } from "./drivers/built-in.js";
+import { findDriverEntry } from "./settings.js";
 import { ValidationError } from "./validation-error.js";
 import { TOKEN_BUDGET_MAX, TOKEN_BUDGET_MIN } from "./token-budget.js";
 import {
@@ -35,8 +37,6 @@ import {
 } from "./notify-config.js";
 
 export { ValidationError };
-
-const EXECUTABLE_DRIVERS = new Set(listBuiltInDriverIds());
 
 const JOB_PROFILES: readonly JobProfile[] = ["code", "docs", "compute"];
 const DOCS_TEMPLATES: readonly NonNullable<StartJobArgs["docsTemplate"]>[] = [
@@ -232,11 +232,24 @@ export function assertContinueMaxRounds(jobMaxRounds: number, extraRounds: numbe
 
 export function validateDriverId(driver: unknown): string | undefined {
   if (driver === undefined || driver === null || driver === "") return undefined;
-  const id = typeof driver === "string" ? driver.trim() : "";
-  if (!EXECUTABLE_DRIVERS.has(id)) {
-    throw new ValidationError(
-      `driver must be a registered built-in id (${[...EXECUTABLE_DRIVERS].join(", ")})`,
-    );
+  if (typeof driver !== "string") {
+    throw new ValidationError("driver must be a string");
+  }
+  const id = driver.trim();
+  if (!id) return undefined;
+  return id;
+}
+
+export function validateDriverIdConfigured(
+  settings: import("./settings.js").RunnerSettings,
+  driver: unknown,
+  label = "driver",
+): string | undefined {
+  const id = validateDriverId(driver);
+  if (!id) return undefined;
+  const entry = findDriverEntry(settings, id);
+  if (!entry || !driverKindHasImplementation(entry.kind)) {
+    throw new ValidationError(`${label} must be a configured driver id with an implementation`);
   }
   return id;
 }
@@ -318,6 +331,29 @@ export function normalizeStartJobArgs(
   }
 
   const driverForValidation = driver ?? "cursor-agent";
+  let stageDrivers: StartJobArgs["stageDrivers"];
+  if (raw.stageDrivers !== undefined && raw.stageDrivers !== null) {
+    if (!isPlainObject(raw.stageDrivers)) {
+      throw new ValidationError("stageDrivers must be an object");
+    }
+    const sd = raw.stageDrivers as Record<string, unknown>;
+    const read = (key: string) => {
+      const v = sd[key];
+      if (v === undefined || v === null || v === "") return undefined;
+      if (typeof v !== "string") {
+        throw new ValidationError(`stageDrivers.${key} must be a string or null`);
+      }
+      const t = v.trim();
+      return t || null;
+    };
+    stageDrivers = {
+      build: read("build"),
+      review: read("review"),
+      rereview: read("rereview"),
+      fix: read("fix"),
+      challenger: read("challenger"),
+    };
+  }
   let stageModels: StartJobArgs["stageModels"];
   if (raw.stageModels !== undefined && raw.stageModels !== null) {
     if (!isPlainObject(raw.stageModels)) {
@@ -361,6 +397,7 @@ export function normalizeStartJobArgs(
     maxRounds,
     model: legacyModel,
     stageModels,
+    stageDrivers,
     driver,
     dryRun,
     ticketUrl,
@@ -645,6 +682,57 @@ export function parseSettingsPatch(payload: Record<string, unknown>): SettingsPa
   }
   if (payload.scopedReview !== undefined && payload.scopedReview !== null) {
     patch.scopedReview = validateScopedReviewPatch(payload.scopedReview);
+  }
+  if (payload.stageDrivers !== undefined && payload.stageDrivers !== null) {
+    if (!isPlainObject(payload.stageDrivers)) {
+      throw new ValidationError("stageDrivers must be an object");
+    }
+    const sd = payload.stageDrivers as Record<string, unknown>;
+    const read = (key: keyof StageDriverDefaults) => {
+      if (sd[key] === undefined) return undefined;
+      const v = sd[key];
+      if (v === null || v === "") return null;
+      if (typeof v !== "string") {
+        throw new ValidationError(`stageDrivers.${key} must be a string or null`);
+      }
+      return v.trim() || null;
+    };
+    patch.stageDrivers = {
+      build: read("build"),
+      review: read("review"),
+      rereview: read("rereview"),
+      fix: read("fix"),
+      challenger: read("challenger"),
+    };
+  }
+  if (payload.openAiCompatible !== undefined && payload.openAiCompatible !== null) {
+    if (!isPlainObject(payload.openAiCompatible)) {
+      throw new ValidationError("openAiCompatible must be an object");
+    }
+    const o = payload.openAiCompatible as Record<string, unknown>;
+    patch.openAiCompatible = {};
+    if (o.onError !== undefined) {
+      if (o.onError !== "fallback" && o.onError !== "fail") {
+        throw new ValidationError('openAiCompatible.onError must be "fallback" or "fail"');
+      }
+      patch.openAiCompatible.onError = o.onError;
+    }
+    if (o.maxConcurrent !== undefined) {
+      patch.openAiCompatible.maxConcurrent = validateBoundedInt(
+        o.maxConcurrent,
+        "openAiCompatible.maxConcurrent",
+        1,
+        32,
+      );
+    }
+    if (o.contextLimit !== undefined) {
+      patch.openAiCompatible.contextLimit = validateBoundedInt(
+        o.contextLimit,
+        "openAiCompatible.contextLimit",
+        1024,
+        1_000_000,
+      );
+    }
   }
   return patch;
 }

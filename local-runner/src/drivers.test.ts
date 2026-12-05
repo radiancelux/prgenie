@@ -3,11 +3,16 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { getAgentDriver, listBuiltInDriverIds } from "./drivers/built-in.js";
+import {
+  getAgentDriver,
+  getAgentDriverForEntry,
+  listBuiltInDriverIds,
+} from "./drivers/built-in.js";
 import { AgentRunner } from "./agent.js";
 import type { RunnerConfig } from "./config.js";
 import { createJob } from "./store.js";
 import { loadSettings, findDriverEntry } from "./settings.js";
+import { resolveDriverEntryOrDefault } from "./job-drivers.js";
 
 function testConfig(dataDir: string): RunnerConfig {
   return {
@@ -87,5 +92,28 @@ describe("agent drivers", () => {
       driverEntry: entry,
     });
     assert.equal(result.code, 0);
+  });
+
+  it("resolves built-in ids missing from settings (slow-dry-run)", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "lr-drv-slow-"));
+    const settings = await loadSettings(dataDir);
+    assert.equal(findDriverEntry(settings, "slow-dry-run"), null);
+    const entry = resolveDriverEntryOrDefault(settings, "slow-dry-run");
+    assert.ok(entry);
+    assert.equal(entry.id, "slow-dry-run");
+    const driver = getAgentDriverForEntry(entry);
+    assert.equal(driver?.id, "slow-dry-run");
+    const runner = new AgentRunner();
+    const result = await runner.run({
+      cwd: "/tmp",
+      prompt: "ping",
+      model: "composer-2.5",
+      logPath: path.join(dataDir, "run.log"),
+      dryRun: true,
+      driverId: "slow-dry-run",
+      driverEntry: entry,
+    });
+    assert.equal(result.code, 0);
+    assert.match(result.output, /slow agent/);
   });
 });

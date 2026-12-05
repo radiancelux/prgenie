@@ -48,8 +48,16 @@ import {
   localizeAgentPrompt,
   priorLocalFeedbackSection,
 } from "./local-review.js";
-import { sumTokenUsageFromLog } from "./usage.js";
+import { splitTokenUsageFromLog } from "./usage.js";
 import { accountStageTokens, budgetExhausted, jobTokensUsed } from "./token-budget.js";
+import { runAgentWithOptionalOpenAiFallback } from "./agent-stage-execute.js";
+import { buildOpenAiCompatibleReviewPrompt } from "./openai-compatible-review-prompt.js";
+import {
+  challengerDriverIdForJob,
+  driverIdForActiveStage,
+  outputFormatForDriverKind,
+  resolveDriverEntryOrDefault,
+} from "./job-drivers.js";
 import {
   fileFollowUps,
   followUpTargetFor,
@@ -317,7 +325,12 @@ async function runAgentStage(
   runModel?: { key?: keyof ResolvedStageModels; model?: string },
   /** Extra env for the agent process only (local review gh guard); runner gh calls keep theirs. */
   agentEnv?: Record<string, string> | null,
-): Promise<{ code: number; output: string; postedToPr?: boolean } | null> {
+): Promise<{
+  code: number;
+  output: string;
+  outputFormat?: "stream-json" | "text";
+  postedToPr?: boolean;
+} | null> {
   const policy = () => watchdogPolicyForJob(job, settings);
   const local = isLocalReview(job, settings);
   if (local) {
@@ -325,6 +338,17 @@ async function runAgentStage(
     const agentPath = agentEnv?.PATH ?? currentJobEnv()?.agentEnv?.PATH ?? jobProcessEnv().PATH;
     const guard = await ghGuardEnv(config.dataDir, agentPath).catch(() => null);
     if (guard) agentEnv = { ...(agentEnv ?? {}), ...guard };
+  }
+  if (opts.driverEntry.kind === "openai-compatible" && stage === "reviewing") {
+    opts = {
+      ...opts,
+      prompt: await buildOpenAiCompatibleReviewPrompt({
+        prompt: opts.prompt,
+        cwd: opts.cwd,
+        baseRef: job.baseRef ?? job.prBaseRefName ?? settings.defaultBaseBranch,
+        contextLimit: settings.openAiCompatible?.contextLimit ?? 16_384,
+      }),
+    };
   }
   const prNumber = job.prNumber;
   const watchPr = local && !job.dryRun && prNumber != null;
@@ -422,7 +446,11 @@ async function runAgentStage(
         const prompt = currentJobEnv()?.ghAccount
           ? withGhAccountPromptRule(opts.prompt)
           : opts.prompt;
-        const run = () => runner.run({ ...opts, prompt, model });
+        const runOpts = { ...opts, prompt, model };
+        const run = () =>
+          runAgentWithOptionalOpenAiFallback(runner, runOpts, settings, job, stage, (line) =>
+            appendFile(job.logPath, line, "utf8").catch(() => undefined),
+          );
         const ctx = currentJobEnv();
         if (!agentEnv && !ctx?.agentEnv) return await run();
         return await runWithJobEnv(
@@ -438,10 +466,11 @@ async function runAgentStage(
 
   await runAfterAgentStageHook();
   // Attribute this stage's tokens (#280) before anything can return.
-  const usageNow = await sumTokenUsageFromLog(job.logPath).catch(() => null);
-  if (usageNow) {
-    job.tokenUsage = usageNow;
-    accountStageTokens(job, stage, usageNow);
+  const usageSplit = await splitTokenUsageFromLog(job.logPath).catch(() => null);
+  if (usageSplit) {
+    job.tokenUsage = usageSplit.cloud;
+    job.tokenUsageLocal = usageSplit.local;
+    accountStageTokens(job, stage, usageSplit.cloud);
   }
   if (!wd.ok) {
     job.error = setJobError(job.error, `watchdog: ${wd.reason}`);
@@ -474,7 +503,8 @@ async function runAgentStage(
       await persistJob(config, job, control).catch(() => undefined);
     }
   }
-  return postedToPr ? { ...wd.value, postedToPr: true } : wd.value;
+  const out = postedToPr ? { ...wd.value, postedToPr: true } : wd.value;
+  return out;
 }
 
 function emit(cb: JobCallbacks | undefined, job: JobRecord, event: JobEvent): void {
@@ -610,8 +640,11 @@ async function persistJob(
   control: JobControl,
 ): Promise<void> {
   JobControl.syncSteerQueueForPersist(job, control);
-  const usage = await sumTokenUsageFromLog(job.logPath);
-  if (usage) job.tokenUsage = usage;
+  const usageSplit = await splitTokenUsageFromLog(job.logPath).catch(() => null);
+  if (usageSplit) {
+    job.tokenUsage = usageSplit.cloud;
+    job.tokenUsageLocal = usageSplit.local;
+  }
   try {
     await saveJob(config.dataDir, job);
   } catch (err) {
@@ -639,8 +672,11 @@ async function pauseIfOverBudget(
   resumeStage: JobBudgetPause["resumeStage"],
   cb?: JobCallbacks,
 ): Promise<boolean> {
-  const usage = await sumTokenUsageFromLog(job.logPath).catch(() => null);
-  if (usage) job.tokenUsage = usage;
+  const usageSplit = await splitTokenUsageFromLog(job.logPath).catch(() => null);
+  if (usageSplit) {
+    job.tokenUsage = usageSplit.cloud;
+    job.tokenUsageLocal = usageSplit.local;
+  }
   if (!budgetExhausted(job)) return false;
   const used = jobTokensUsed(job);
   const budget = job.tokenBudget ?? 0;
@@ -659,6 +695,30 @@ async function pauseIfOverBudget(
   await setStage(config, job, "budget_exceeded", control, cb);
   emit(cb, job, { type: "done", stage: "budget_exceeded" });
   return true;
+}
+
+function stageAgentBinding(
+  job: JobRecord,
+  settings: Awaited<ReturnType<typeof loadSettings>>,
+  stage: "building" | "reviewing" | "fixing",
+  opts?: { challenger?: boolean },
+): {
+  driverId: string;
+  driverEntry: NonNullable<ReturnType<typeof findDriverEntry>>;
+  outputFormat: "stream-json" | "text";
+} {
+  const driverId = opts?.challenger
+    ? challengerDriverIdForJob(job, settings)
+    : driverIdForActiveStage(job, settings, stage);
+  const driverEntry = resolveDriverEntryOrDefault(settings, driverId);
+  if (!driverEntry) {
+    throw new Error(`Unknown driver: ${driverId}`);
+  }
+  return {
+    driverId,
+    driverEntry,
+    outputFormat: outputFormatForDriverKind(driverEntry.kind),
+  };
 }
 
 async function setStage(
@@ -685,10 +745,9 @@ export async function runFixStage(
   settings: Awaited<ReturnType<typeof loadSettings>>,
   baseSettings: Awaited<ReturnType<typeof loadSettings>>,
   wt: string,
-  outputFormat: "stream-json" | "text",
-  driverEntry: NonNullable<ReturnType<typeof findDriverEntry>>,
   callbacks?: JobCallbacks,
 ): Promise<boolean> {
+  const { driverId, driverEntry, outputFormat } = stageAgentBinding(job, settings, "fixing");
   await setStage(config, job, "fixing", control, callbacks);
   const fixBase = await syncBaseForRound(config, job, control, wt, callbacks);
   if (fixBase) baseSettings = baseRefSettingsForJob(job, settings);
@@ -743,11 +802,12 @@ export async function runFixStage(
       dryRun: job.dryRun,
       outputFormat,
       signal: control.signal,
-      driverId: job.driverId,
+      driverId,
       driverEntry,
     },
     callbacks?.watchdogTiming,
   );
+  const fixOutputFormat = fixRun?.outputFormat ?? outputFormat;
   if (control.stopRequested) {
     runner.kill();
     job.stopRequested = true;
@@ -781,7 +841,7 @@ export async function runFixStage(
       control,
       "fixing",
       fixRun.output,
-      outputFormat,
+      fixOutputFormat,
       job.input.fixPromptFile,
       callbacks,
     ))
@@ -791,7 +851,7 @@ export async function runFixStage(
   if (isLocalReview(job, settings)) {
     const last = job.roundHistory?.at(-1);
     if (last) {
-      last.fixSummary = capFeedback(agentStageFinalText(fixRun.output, outputFormat));
+      last.fixSummary = capFeedback(agentStageFinalText(fixRun.output, fixOutputFormat));
       if (fixRun.postedToPr) last.postedToPr = true;
     }
     if (fixRun.postedToPr) job.postedToPr = true;
@@ -955,15 +1015,13 @@ async function runJobLoopInner(
     }
     const settings = await loadSettings(config.dataDir);
     let baseSettings = baseRefSettingsForJob(job, settings);
-    const driverEntry =
-      findDriverEntry(settings, job.driverId) ?? findDriverEntry(settings, "cursor-agent");
-    if (!driverEntry) {
+    const jobDriver = resolveDriverEntryOrDefault(settings, job.driverId);
+    if (!jobDriver) {
       job.error = `Unknown driver: ${job.driverId}`;
       await setStage(config, job, "failed", control, callbacks);
       return;
     }
-    const outputFormat: "stream-json" | "text" =
-      driverEntry.kind === "local-model" ? "text" : "stream-json";
+    const buildAgent = stageAgentBinding(job, settings, "building");
 
     let repoRoot = job.input.repoPath;
     if (job.input.remote && !repoRoot) {
@@ -1053,7 +1111,7 @@ async function runJobLoopInner(
             repoRoot,
             mainWorktree: wt,
             taskPrompt: fullPrompt,
-            outputFormat,
+            outputFormat: buildAgent.outputFormat,
             buildModel,
             onLog: (line) => runnerLog(callbacks, job, line),
             runCandidate: (_index, cwd, candidatePrompt, model) =>
@@ -1070,10 +1128,10 @@ async function runJobLoopInner(
                   model,
                   logPath: job.logPath,
                   dryRun: job.dryRun,
-                  outputFormat,
+                  outputFormat: buildAgent.outputFormat,
                   signal: control.signal,
-                  driverId: job.driverId,
-                  driverEntry,
+                  driverId: buildAgent.driverId,
+                  driverEntry: buildAgent.driverEntry,
                 },
                 callbacks?.watchdogTiming,
                 { key: "build", model },
@@ -1092,10 +1150,10 @@ async function runJobLoopInner(
                   model,
                   logPath: job.logPath,
                   dryRun: job.dryRun,
-                  outputFormat,
+                  outputFormat: buildAgent.outputFormat,
                   signal: control.signal,
-                  driverId: job.driverId,
-                  driverEntry,
+                  driverId: buildAgent.driverId,
+                  driverEntry: buildAgent.driverEntry,
                 },
                 callbacks?.watchdogTiming,
                 { key: "build", model },
@@ -1115,10 +1173,10 @@ async function runJobLoopInner(
             model: job.model,
             logPath: job.logPath,
             dryRun: job.dryRun,
-            outputFormat,
+            outputFormat: buildAgent.outputFormat,
             signal: control.signal,
-            driverId: job.driverId,
-            driverEntry,
+            driverId: buildAgent.driverId,
+            driverEntry: buildAgent.driverEntry,
           };
           const result = await runAgentStage(
             runner,
@@ -1149,7 +1207,7 @@ async function runJobLoopInner(
               control,
               "building",
               result.output,
-              outputFormat,
+              result.outputFormat ?? buildAgent.outputFormat,
               job.input.promptFile,
               callbacks,
               () => {
@@ -1284,8 +1342,6 @@ async function runJobLoopInner(
         settings,
         baseSettings,
         wt,
-        outputFormat,
-        driverEntry,
         callbacks,
       );
       if (!ok) return;
@@ -1338,6 +1394,7 @@ async function runJobLoopInner(
         ? `${reviewPrompt}\n\nPR: ${prLabel}\n\n--- steer ---\n${reviewSteer}`
         : `${reviewPrompt}\n\nPR: ${prLabel}`;
 
+      const reviewAgent = stageAgentBinding(job, settings, "reviewing");
       const reviewRun = await runAgentStage(
         runner,
         config,
@@ -1351,13 +1408,14 @@ async function runJobLoopInner(
           model: job.model,
           logPath: job.logPath,
           dryRun: job.dryRun,
-          outputFormat,
+          outputFormat: reviewAgent.outputFormat,
           signal: control.signal,
-          driverId: job.driverId,
-          driverEntry,
+          driverId: reviewAgent.driverId,
+          driverEntry: reviewAgent.driverEntry,
         },
         callbacks?.watchdogTiming,
       );
+      const reviewOutputFormat = reviewRun?.outputFormat ?? reviewAgent.outputFormat;
       if (await checkStop()) return;
       if (!reviewRun || reviewRun.code !== 0) {
         if (!reviewRun) {
@@ -1386,7 +1444,7 @@ async function runJobLoopInner(
         const resolved = await resolveReviewVerdict({
           githubVerdict,
           reviewOutput: reviewRun.output,
-          outputFormat,
+          outputFormat: reviewOutputFormat,
           mirrorToPr:
             interrogate || localReview ? undefined : (body) => postPrComment(wt, prNumber, body),
           log: (line) => runnerLog(callbacks, job, line),
@@ -1395,9 +1453,9 @@ async function runJobLoopInner(
         verdict = resolved?.verdict ?? null;
 
         if (interrogate) {
-          const primaryText = reviewerFinalText(reviewRun.output, outputFormat);
+          const primaryText = reviewerFinalText(reviewRun.output, reviewOutputFormat);
           const primaryVerdict =
-            verdict ?? parsePrimaryReviewVerdict(reviewRun.output, outputFormat);
+            verdict ?? parsePrimaryReviewVerdict(reviewRun.output, reviewOutputFormat);
           if (!primaryVerdict) {
             job.error =
               "Primary reviewer did not return VERDICT: APPROVE or VERDICT: CHANGES in the local message (interrogate mode)";
@@ -1411,6 +1469,9 @@ async function runJobLoopInner(
           );
           const challengerBrief = challengerBriefForJob(job);
           const challengerPrompt = `${challengerBrief}\n\nPR: ${prLabel}\n\n--- primary review (context) ---\n${primaryText}`;
+          const challengerAgent = stageAgentBinding(job, settings, "reviewing", {
+            challenger: true,
+          });
           const challengerRun = await runAgentStage(
             runner,
             config,
@@ -1424,14 +1485,16 @@ async function runJobLoopInner(
               model: challengerModelForJob(job),
               logPath: job.logPath,
               dryRun: job.dryRun,
-              outputFormat,
+              outputFormat: challengerAgent.outputFormat,
               signal: control.signal,
-              driverId: job.driverId,
-              driverEntry,
+              driverId: challengerAgent.driverId,
+              driverEntry: challengerAgent.driverEntry,
             },
             callbacks?.watchdogTiming,
             { key: "challenger", model: challengerModelForJob(job) },
           );
+          const challengerOutputFormat =
+            challengerRun?.outputFormat ?? challengerAgent.outputFormat;
           if (await checkStop()) return;
           if (!challengerRun || challengerRun.code !== 0) {
             job.error = challengerRun
@@ -1440,12 +1503,12 @@ async function runJobLoopInner(
             await setStage(config, job, challengerRun ? "failed" : "stuck", control, callbacks);
             return;
           }
-          const challengerText = reviewerFinalText(challengerRun.output, outputFormat);
+          const challengerText = reviewerFinalText(challengerRun.output, challengerOutputFormat);
           const parsed = parseInterrogateFindings(challengerText);
           const verifiedRound = await verifyInterrogateFindings(wt, parsed);
           verifiedRound.dropped.selfReportedCount = challengerDroppedSelfReport(
             challengerText,
-            outputFormat,
+            challengerOutputFormat,
           );
           verdict = resolveInterrogateVerdict(primaryVerdict, verifiedRound.verified);
           interrogateVerified = verifiedRound.verified.length;
@@ -1479,7 +1542,7 @@ async function runJobLoopInner(
         await setStage(config, job, "failed", control, callbacks);
         return;
       }
-      const reviewerText = reviewerFinalText(reviewRun.output, outputFormat);
+      const reviewerText = reviewerFinalText(reviewRun.output, reviewOutputFormat);
       let scoped: ScopedFindings | null = null;
       let scopedApprove = false;
       if (scopedOn && job.prNumber != null) {
@@ -1584,18 +1647,7 @@ async function runJobLoopInner(
       if (await pauseIfOverBudget(config, job, control, "reviewing", "fixing", callbacks)) return;
 
       if (
-        !(await runFixStage(
-          runner,
-          config,
-          job,
-          control,
-          settings,
-          baseSettings,
-          wt,
-          outputFormat,
-          driverEntry,
-          callbacks,
-        ))
+        !(await runFixStage(runner, config, job, control, settings, baseSettings, wt, callbacks))
       ) {
         return;
       }

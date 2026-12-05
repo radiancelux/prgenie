@@ -66,9 +66,22 @@ export const RUNNER_MCP_TOOLS = [
           description:
             "Optional per-candidate build models for arena fan-out (#250); length must not exceed arenaCandidates.",
         },
+        stageDrivers: {
+          type: "object",
+          description:
+            "Per-stage agent driver ids (#299). Each wins over the job driver. Use an openai-compatible driver id for local review only when configured in Setup.",
+          properties: {
+            build: { type: "string" },
+            review: { type: "string" },
+            rereview: { type: "string" },
+            fix: { type: "string" },
+            challenger: { type: "string" },
+          },
+        },
         driver: {
           type: "string",
-          description: "Agent driver id (cursor-agent, claude-code, local-model)",
+          description:
+            "Default agent driver id for stages without a stageDrivers entry (cursor-agent, claude-code, local-model, openai-compatible, or a custom id)",
         },
         dryRun: { type: "boolean" },
         ticketUrl: {

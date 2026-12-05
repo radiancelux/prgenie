@@ -134,6 +134,10 @@ export function jobTokensUsed(job: JobRecord): number {
   return job.tokenUsage?.total ?? 0;
 }
 
+export function jobLocalTokensUsed(job: JobRecord): number {
+  return job.tokenUsageLocal?.total ?? 0;
+}
+
 /** True when the job has a budget and its tokens reached it. */
 export function budgetExhausted(job: JobRecord): boolean {
   const budget = job.tokenBudget ?? 0;

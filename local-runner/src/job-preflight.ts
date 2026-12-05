@@ -70,6 +70,7 @@ function driverBinaryName(settings: RunnerSettings, driverId: string): string | 
   if (entry.kind === "cursor-agent") return "cursor-agent";
   if (entry.kind === "claude-code") return "claude";
   if (entry.kind === "local-model") return entry.binary?.trim() || "ollama";
+  if (entry.kind === "openai-compatible") return null;
   return null;
 }
 

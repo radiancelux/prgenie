@@ -12,6 +12,8 @@ import { planCursorAgentSpawn } from "../agent-prompt-delivery.js";
 import { childProcessSpawnOptions } from "../spawn-options.js";
 import { jobProcessEnv } from "../job-env.js";
 import { binaryOnPath, escalatingKill } from "./driver-types.js";
+import { openAiCompatibleDriver } from "./openai-compatible.js";
+import type { DriverEntry, DriverKind } from "../settings.js";
 import { WATCHDOG_CHILD_GRACE_MS } from "../runner-policy.js";
 import { agentTreeSpawn, reapAgentTree, trackAgentGroup } from "../agent-proc-tree.js";
 
@@ -359,13 +361,43 @@ const BUILT_IN: Record<string, AgentDriver> = {
   "cursor-agent": cursorAgentDriver,
   "claude-code": claudeCodeDriver,
   "local-model": localModelDriver,
+  "openai-compatible": openAiCompatibleDriver,
   "slow-dry-run": slowDryRunDriver,
 };
 
+const BY_KIND: Record<string, AgentDriver> = {
+  "cursor-agent": cursorAgentDriver,
+  "claude-code": claudeCodeDriver,
+  "local-model": localModelDriver,
+  "openai-compatible": openAiCompatibleDriver,
+};
+
+export function driverKindHasImplementation(kind: DriverKind): boolean {
+  return kind !== "custom" && kind in BY_KIND;
+}
+
+export function builtInDriverEntry(id: string): DriverEntry | null {
+  if (!BUILT_IN[id]) return null;
+  const kind = (id in BY_KIND ? id : "custom") as DriverKind;
+  return { id, kind };
+}
+
+export function getAgentDriverForEntry(entry: DriverEntry): AgentDriver | null {
+  // Prefer id so test-only / alias built-ins (slow-dry-run) work even when kind is "custom".
+  if (BUILT_IN[entry.id]) return BUILT_IN[entry.id];
+  if (entry.kind === "custom") return null;
+  return BY_KIND[entry.kind] ?? null;
+}
+
+/** @deprecated Prefer {@link getAgentDriverForEntry} — ids may be user-defined (#299). */
 export function getAgentDriver(driverId: string): AgentDriver | null {
   return BUILT_IN[driverId] ?? null;
 }
 
 export function listBuiltInDriverIds(): string[] {
   return Object.keys(BUILT_IN);
+}
+
+export function listDriverKindsWithImplementation(): DriverKind[] {
+  return Object.keys(BY_KIND) as DriverKind[];
 }

@@ -100,6 +100,14 @@ export type JobStageModels = {
 
 export type JobStageModelsInput = Partial<JobStageModels>;
 
+export type JobStageDrivers = {
+  build?: string | null;
+  review?: string | null;
+  rereview?: string | null;
+  fix?: string | null;
+  challenger?: string | null;
+};
+
 /** One review round, recorded after its verdict (#277). */
 export type JobRoundSummary = {
   round: number;
@@ -153,6 +161,8 @@ export interface JobInput {
   model?: string;
   /** Per-stage model overrides at job creation. */
   stageModels?: JobStageModelsInput;
+  /** Per-stage driver overrides at job creation (#299). */
+  stageDrivers?: JobStageDrivers;
   /** Agent driver id (cursor-agent, claude-code, local-model, …). */
   driver?: string;
   /** Clone URL instead of local repoPath when set. */
@@ -313,6 +323,7 @@ export type JobContinueHistoryEntry = {
 export type JobEffectiveSnapshot = {
   maxRounds: number;
   stageModels: JobStageModels;
+  stageDrivers?: JobStageDrivers;
   baseRef: string | null;
   watchdogInactivityMs: number;
   watchdogStageCapMs: number;
@@ -341,6 +352,15 @@ export interface JobRecord {
   model: string;
   /** Resolved per-stage models snapshot at job creation. */
   stageModels?: JobStageModels;
+  /** Resolved per-stage driver ids at job creation (#299). */
+  stageDrivers?: JobStageDrivers;
+  /** OpenAI-compatible stages that fell back to the job cloud driver. */
+  openAiCompatibleFallbacks?: Array<{
+    stage: string;
+    endpoint: string;
+    errorKind: string;
+    at: string;
+  }>;
   /**
    * Driver-reported or observed model id per stage (when known).
    * Review round 1 is `review`; review round 2+ is `rereview`.
@@ -387,6 +407,8 @@ export interface JobRecord {
   /** Base title for agent row (without Linear issue prefix). */
   title: string;
   tokenUsage: TokenUsage | null;
+  /** Local / $0 tokens (#299); excluded from {@link JobRecord.tokenBudget} accounting. */
+  tokenUsageLocal?: TokenUsage | null;
   ciStatus: CiStatusInfo | null;
   lastVerdict: "APPROVE" | "CHANGES" | null;
   /** Local review mode: the job's gh account posted a comment or review during an agent stage. */
@@ -460,6 +482,7 @@ export interface StartJobArgs {
   maxRounds?: number;
   model?: string;
   stageModels?: JobStageModelsInput;
+  stageDrivers?: JobStageDrivers;
   driver?: string;
   dryRun?: boolean;
   ticketUrl?: string;

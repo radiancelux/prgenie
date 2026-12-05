@@ -41,7 +41,31 @@ import {
   validateWatchdogPatch,
 } from "./settings-validation.js";
 
-export type DriverKind = "cursor-agent" | "claude-code" | "local-model" | "custom";
+export type DriverKind =
+  "cursor-agent" | "claude-code" | "local-model" | "openai-compatible" | "custom";
+
+export type OpenAiCompatibleSettings = {
+  /** Default: "fallback" */
+  onError: "fallback" | "fail";
+  /** Per unique endpoint URL, default 1 */
+  maxConcurrent: number;
+  /** Prompt budget in tokens, default 16384 */
+  contextLimit: number;
+};
+
+export const DEFAULT_OPENAI_COMPATIBLE: OpenAiCompatibleSettings = {
+  onError: "fallback",
+  maxConcurrent: 1,
+  contextLimit: 16_384,
+};
+
+export type StageDriverDefaults = {
+  build?: string | null;
+  review?: string | null;
+  rereview?: string | null;
+  fix?: string | null;
+  challenger?: string | null;
+};
 
 export type DriverEntry = {
   id: string;
@@ -90,6 +114,9 @@ export type RunnerSettings = {
   defaultDriver: string | null;
   defaultMaxRounds: number;
   stageModels: StageModelDefaults;
+  /** Per-stage agent driver overrides (#299). null/omit = use job default driver. */
+  stageDrivers: StageDriverDefaults;
+  openAiCompatible: OpenAiCompatibleSettings;
   watchdog: ReturnType<typeof parseWatchdogPolicy>;
   maxActiveJobs: number;
   /**
@@ -220,6 +247,13 @@ const DEFAULT_DRIVERS: DriverEntry[] = [
     endpoint: "http://127.0.0.1:11434",
     notes: "Local Ollama; model from job or defaultModel",
   },
+  {
+    id: "openai-compatible",
+    kind: "openai-compatible",
+    endpoint: null,
+    apiKey: null,
+    notes: "Opt-in OpenAI-compatible server (llama-server, Ollama /v1, LM Studio, vLLM)",
+  },
 ];
 
 const DEFAULT_NOTIFY_EVENTS: NotifyEventSettings = {
@@ -248,6 +282,8 @@ const DEFAULT: RunnerSettings = {
   defaultDriver: "cursor-agent",
   defaultMaxRounds: BUILTIN_DEFAULT_MAX_ROUNDS,
   stageModels: { ...DEFAULT_STAGE_MODELS },
+  stageDrivers: {},
+  openAiCompatible: { ...DEFAULT_OPENAI_COMPATIBLE },
   watchdog: { ...DEFAULT_WATCHDOG },
   maxActiveJobs: MAX_ACTIVE_JOBS_DEFAULT,
   autoContinueOnBoot: true,
@@ -334,6 +370,38 @@ function parseStageModels(raw: Partial<RunnerSettings>): StageModelDefaults {
   return stage;
 }
 
+export function normalizeStageDrivers(
+  raw: Partial<StageDriverDefaults> | undefined,
+): StageDriverDefaults {
+  const out: StageDriverDefaults = {};
+  const keys = ["build", "review", "rereview", "fix", "challenger"] as const;
+  for (const key of keys) {
+    const v = raw?.[key];
+    if (v === undefined) continue;
+    if (v === null || (typeof v === "string" && !v.trim())) {
+      out[key] = null;
+      continue;
+    }
+    if (typeof v === "string" && v.trim()) out[key] = v.trim();
+  }
+  return out;
+}
+
+function parseOpenAiCompatibleSettings(raw: unknown): OpenAiCompatibleSettings {
+  const o =
+    raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const onError = o.onError === "fail" ? "fail" : "fallback";
+  const maxConcurrent =
+    typeof o.maxConcurrent === "number" && o.maxConcurrent >= 1
+      ? Math.min(32, Math.floor(o.maxConcurrent))
+      : DEFAULT_OPENAI_COMPATIBLE.maxConcurrent;
+  const contextLimit =
+    typeof o.contextLimit === "number" && o.contextLimit >= 1024
+      ? Math.min(1_000_000, Math.floor(o.contextLimit))
+      : DEFAULT_OPENAI_COMPATIBLE.contextLimit;
+  return { onError, maxConcurrent, contextLimit };
+}
+
 /** Lenient on-disk parse: one hand-edited bad value must not reset every other setting. */
 function parseSettings(raw: Partial<RunnerSettings>): RunnerSettings {
   const version = raw.version === 2 || raw.defaultMaxRounds !== undefined ? 2 : 1;
@@ -370,6 +438,8 @@ function parseSettings(raw: Partial<RunnerSettings>): RunnerSettings {
       MAX_ROUNDS_MAX,
     ),
     stageModels,
+    stageDrivers: normalizeStageDrivers(raw.stageDrivers),
+    openAiCompatible: parseOpenAiCompatibleSettings(raw.openAiCompatible),
     watchdog: parseWatchdogPolicy(raw.watchdog),
     maxActiveJobs: parseBoundedInt(
       raw.maxActiveJobs,
@@ -480,6 +550,8 @@ export type SettingsPatch = {
   defaultDriver?: string | null;
   defaultMaxRounds?: number;
   stageModels?: Partial<StageModelDefaults>;
+  stageDrivers?: Partial<StageDriverDefaults>;
+  openAiCompatible?: Partial<OpenAiCompatibleSettings>;
   watchdog?: Partial<RunnerSettings["watchdog"]>;
   maxActiveJobs?: number;
   autoContinueOnBoot?: boolean;
@@ -569,6 +641,14 @@ export async function saveSettings(dataDir: string, patch: SettingsPatch): Promi
         ? validateDefaultMaxRounds(patch.defaultMaxRounds)
         : current.defaultMaxRounds,
     stageModels: mergeStageModels(current.stageModels, patch.stageModels),
+    stageDrivers:
+      patch.stageDrivers !== undefined
+        ? normalizeStageDrivers({ ...current.stageDrivers, ...patch.stageDrivers })
+        : current.stageDrivers,
+    openAiCompatible:
+      patch.openAiCompatible !== undefined
+        ? parseOpenAiCompatibleSettings({ ...current.openAiCompatible, ...patch.openAiCompatible })
+        : current.openAiCompatible,
     watchdog:
       patch.watchdog !== undefined
         ? parseWatchdogPolicy({ ...current.watchdog, ...validateWatchdogPatch(patch.watchdog) })
@@ -684,5 +764,6 @@ export function findDriverEntry(settings: RunnerSettings, driverId: string): Dri
   if (id === "cursor-agent") return DEFAULT_DRIVERS[0];
   if (id === "claude-code") return DEFAULT_DRIVERS[1];
   if (id === "local-model") return DEFAULT_DRIVERS[2];
+  if (id === "openai-compatible") return DEFAULT_DRIVERS[3];
   return null;
 }

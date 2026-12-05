@@ -434,8 +434,10 @@ export function runnerUiHtml(
     function fmtTokens(u, j) {
       const budget = j && j.tokenBudget > 0 ? j.tokenBudget : 0;
       const total = u ? (u.total ?? (u.input + u.output + (u.cacheRead||0) + (u.cacheWrite||0))) : 0;
-      if (!total && !budget) return "—";
+      const localTotal = j && j.tokenUsageLocal ? (j.tokenUsageLocal.total ?? 0) : 0;
+      if (!total && !budget && !localTotal) return "—";
       let compact = total ? compactTokens(total) : "0";
+      if (localTotal) compact += " + " + compactTokens(localTotal) + " local";
       if (budget) compact += " / " + compactTokens(budget);
       const parts = [];
       if (u) parts.push("in " + (u.input||0) + ", out " + (u.output||0) + ", cache read " + (u.cacheRead||0) + ", cache write " + (u.cacheWrite||0));

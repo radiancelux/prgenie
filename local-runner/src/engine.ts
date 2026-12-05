@@ -45,6 +45,7 @@ import {
 } from "./job-settling.js";
 import { ContinueJobError, continueJobFromRaw } from "./job-continue.js";
 import { normalizeStartJobArgs, ValidationError } from "./settings-validation.js";
+import { validateJobDriverRouting } from "./job-drivers.js";
 import { resolveJobTarget } from "./job-target.js";
 import {
   formatJobPreflightErrors,
@@ -350,6 +351,12 @@ export class RunnerEngine extends EventEmitter {
     await assertNoTerminalBranchOwner(jobs, args.branch, repoSlug, target.repoPath);
     const effectiveDryRun = args.dryRun ?? this.config.dryRun;
     // gh checks run as the account the job will use (#286), not the global active one.
+    validateJobDriverRouting(settings, {
+      driver: args.driver,
+      stageDrivers: args.stageDrivers,
+      stageModels: args.stageModels,
+      model: args.model,
+    });
     const preflight = await withRepoGhIdentity(
       this.config,
       !effectiveDryRun && target.repoSlug?.includes("/") ? target.repoSlug : null,

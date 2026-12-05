@@ -209,8 +209,6 @@ async function fixStageFor(tag: string, resolve: (wt: string) => Promise<void>) 
     }
   }
   const settings = await loadSettings(dataDir);
-  const driver = findDriverEntry(settings, "cursor-agent");
-  assert.ok(driver);
   const control = JobControl.fromPersisted(job);
   const ok = await runFixStage(
     new FixRunner(),
@@ -220,8 +218,6 @@ async function fixStageFor(tag: string, resolve: (wt: string) => Promise<void>) 
     settings,
     settings,
     wt,
-    "text",
-    driver,
     { prePushCiGate: async () => ({ ok: true, results: [], evidenceText: "", skipped: true }) },
   );
   return { ok, job, prompts, wt };
