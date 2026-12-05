@@ -6,6 +6,7 @@ import {
   BUILTIN_REREVIEW_MODEL,
 } from "./runner-policy.js";
 import type { DriverKind, RunnerSettings, StageModelDefaults } from "./settings.js";
+import { findDriverEntry } from "./settings.js";
 import { ValidationError } from "./validation-error.js";
 
 export type ResolvedStageModels = {
@@ -31,6 +32,81 @@ export function driverSupportsAutoForKind(kind: DriverKind): boolean {
 
 export function driverSupportsAuto(driverId: string): boolean {
   return driverId.trim() === "cursor-agent";
+}
+
+type StageModelKey = "build" | "review" | "rereview" | "fix" | "challenger";
+
+/** Driver id for one stage: job override, then settings, then the job driver. */
+export function driverIdForStageModels(
+  settings: RunnerSettings,
+  input: Pick<JobInput, "stageDrivers"> | undefined,
+  jobDriverId: string,
+  key: StageModelKey,
+): string {
+  const fromJob = input?.stageDrivers?.[key];
+  const fromSettings = settings.stageDrivers?.[key];
+  return (
+    (typeof fromJob === "string" && fromJob.trim() ? fromJob.trim() : null) ??
+    (typeof fromSettings === "string" && fromSettings.trim() ? fromSettings.trim() : null) ??
+    jobDriverId
+  );
+}
+
+export function driverSupportsAutoForStage(
+  settings: RunnerSettings,
+  jobDriverId: string,
+  input: Pick<JobInput, "stageDrivers"> | undefined,
+  key: StageModelKey,
+): boolean {
+  const id = driverIdForStageModels(settings, input, jobDriverId, key);
+  const entry = findDriverEntry(settings, id);
+  if (entry) return driverSupportsAutoForKind(entry.kind);
+  return driverSupportsAuto(id);
+}
+
+/**
+ * Model to use when an openai-compatible stage falls back to the cloud driver.
+ * Uses the cloud stage's own configured model (settings / default), never the
+ * local model id that the failed stage was running.
+ */
+export function cloudFallbackModelForStage(
+  settings: RunnerSettings,
+  job: JobRecord,
+  stage: "building" | "reviewing" | "fixing",
+  localModel: string,
+  cloudDriverKind: DriverKind,
+): string {
+  const key = stageModelKeyForRun(stage, job.reviewRound ?? 1);
+  const local = localModel.trim();
+  const usable = (value: string | null | undefined): string | null => {
+    const v = value?.trim();
+    if (!v || v === local) return null;
+    if (v === "auto" && !driverSupportsAutoForKind(cloudDriverKind)) return null;
+    return v;
+  };
+
+  const settingsModels = settings.stageModels;
+  const candidates: Array<string | null | undefined> = [];
+  if (key === "review") {
+    candidates.push(settingsModels?.review, settings.defaultModel, job.model);
+  } else if (key === "rereview") {
+    candidates.push(
+      settingsModels?.rereview,
+      settingsModels?.review,
+      settings.defaultModel,
+      job.model,
+    );
+  } else if (key === "fix") {
+    candidates.push(settingsModels?.fix, settingsModels?.build, settings.defaultModel, job.model);
+  } else {
+    candidates.push(settingsModels?.build, settings.defaultModel, job.model);
+  }
+  for (const c of candidates) {
+    const v = usable(c);
+    if (v) return v;
+  }
+  if (driverSupportsAutoForKind(cloudDriverKind)) return "auto";
+  return "composer-2.5";
 }
 
 export function normalizeStageModels(
@@ -82,11 +158,12 @@ export function resolveStageModelsForJob(
   input: JobInput,
   driverId: string,
 ): ResolvedStageModelsWithSources {
-  const supportsAuto = driverSupportsAuto(driverId);
   const requested = input.stageModels;
   const requestAll = input.model;
   const defaults = settings.stageModels;
   const env: ResolvedModel = { value: config.defaultModel, source: "env" };
+  const autoFor = (key: StageModelKey): boolean =>
+    driverSupportsAutoForStage(settings, driverId, input, key);
 
   const settingsBuild: ModelCandidate[] = [
     [defaults.build, "settings"],
@@ -107,8 +184,8 @@ export function resolveStageModelsForJob(
     [
       [requested?.rereview, "job"],
       [requestAll, "job"],
-      [settingsRereview === "auto" && !supportsAuto ? null : settingsRereview, "settings"],
-      [supportsAuto ? BUILTIN_REREVIEW_MODEL : null, "builtin"],
+      [settingsRereview === "auto" && !autoFor("rereview") ? null : settingsRereview, "settings"],
+      [autoFor("rereview") ? BUILTIN_REREVIEW_MODEL : null, "builtin"],
     ],
     review,
   );
@@ -117,8 +194,8 @@ export function resolveStageModelsForJob(
     [
       [requested?.fix, "job"],
       [requestAll, "job"],
-      [settingsFix === "auto" && !supportsAuto ? null : settingsFix, "settings"],
-      [supportsAuto ? BUILTIN_FIX_MODEL : null, "builtin"],
+      [settingsFix === "auto" && !autoFor("fix") ? null : settingsFix, "settings"],
+      [autoFor("fix") ? BUILTIN_FIX_MODEL : null, "builtin"],
     ],
     build,
   );
@@ -126,10 +203,13 @@ export function resolveStageModelsForJob(
   let challenger = firstModel(
     [
       [requested?.challenger, "job"],
-      [settingsChallenger === "auto" && !supportsAuto ? null : settingsChallenger, "settings"],
-      [supportsAuto ? BUILTIN_CHALLENGER_MODEL : null, "builtin"],
+      [
+        settingsChallenger === "auto" && !autoFor("challenger") ? null : settingsChallenger,
+        "settings",
+      ],
+      [autoFor("challenger") ? BUILTIN_CHALLENGER_MODEL : null, "builtin"],
     ],
-    challengerFallback(review, rereview, supportsAuto),
+    challengerFallback(review, rereview, autoFor("challenger")),
   );
   if (challenger.value === review.value && rereview.value !== review.value) {
     challenger = { ...rereview };
@@ -142,9 +222,10 @@ export function resolveStageModelsForJob(
     ["rereview", rereview.value],
     ["challenger", challenger.value],
   ] as const) {
-    if (model === "auto" && !supportsAuto) {
+    if (model === "auto" && !autoFor(stage)) {
+      const stageDriver = driverIdForStageModels(settings, input, driverId, stage);
       throw new ValidationError(
-        `driver ${driverId} does not support model "auto" for ${stage} stage`,
+        `driver ${stageDriver} does not support model "auto" for ${stage} stage`,
       );
     }
   }

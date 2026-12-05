@@ -51,6 +51,7 @@ import {
 import { splitTokenUsageFromLog } from "./usage.js";
 import { accountStageTokens, budgetExhausted, jobTokensUsed } from "./token-budget.js";
 import { runAgentWithOptionalOpenAiFallback } from "./agent-stage-execute.js";
+import { buildOpenAiCompatibleReviewPrompt } from "./openai-compatible-review-prompt.js";
 import {
   challengerDriverIdForJob,
   driverIdForActiveStage,
@@ -337,6 +338,17 @@ async function runAgentStage(
     const agentPath = agentEnv?.PATH ?? currentJobEnv()?.agentEnv?.PATH ?? jobProcessEnv().PATH;
     const guard = await ghGuardEnv(config.dataDir, agentPath).catch(() => null);
     if (guard) agentEnv = { ...(agentEnv ?? {}), ...guard };
+  }
+  if (opts.driverEntry.kind === "openai-compatible" && stage === "reviewing") {
+    opts = {
+      ...opts,
+      prompt: await buildOpenAiCompatibleReviewPrompt({
+        prompt: opts.prompt,
+        cwd: opts.cwd,
+        baseRef: job.baseRef ?? job.prBaseRefName ?? settings.defaultBaseBranch,
+        contextLimit: settings.openAiCompatible?.contextLimit ?? 16_384,
+      }),
+    };
   }
   const prNumber = job.prNumber;
   const watchPr = local && !job.dryRun && prNumber != null;

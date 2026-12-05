@@ -18,6 +18,7 @@ import { runAgentWithOptionalOpenAiFallback } from "./agent-stage-execute.js";
 import { driverIdForActiveStage, validateJobDriverRouting } from "./job-drivers.js";
 import { loadSettings } from "./settings.js";
 import { DEFAULT_OPENAI_COMPATIBLE } from "./settings.js";
+import { cloudFallbackModelForStage, resolveStageModelsForJob } from "./job-models.js";
 
 describe("openai-compatible driver (#299)", () => {
   beforeEach(() => resetEndpointConcurrencyQueues());
@@ -234,5 +235,119 @@ describe("openai-compatible driver (#299)", () => {
     );
     assert.deepEqual(calls, ["openai-compatible", "cursor-agent"]);
     assert.equal(out.code, 0);
+  });
+
+  it("fallback switches to the cloud stage model, never the local model id", async () => {
+    const seen: Array<{ driverId: string; model: string }> = [];
+    const runner = {
+      async run(opts: { driverId: string; model: string }) {
+        seen.push({ driverId: opts.driverId, model: opts.model });
+        if (opts.driverId === "openai-compatible") throw new Error("down");
+        return { code: 0, output: "ok" };
+      },
+    } as unknown as AgentRunner;
+    const fbDir = path.join(os.tmpdir(), `oa-fb-model-${Date.now()}`);
+    await mkdir(fbDir, { recursive: true });
+    const settings = await loadSettings(fbDir);
+    settings.defaultModel = "composer-2.5";
+    settings.stageModels = { ...settings.stageModels, review: "composer-2.5" };
+    const job = {
+      driverId: "cursor-agent",
+      reviewRound: 1,
+      model: "composer-2.5",
+      stageModels: { build: "composer-2.5", review: "humphreysAI-coder", fix: "composer-2.5" },
+    } as JobRecord;
+    assert.equal(
+      cloudFallbackModelForStage(settings, job, "reviewing", "humphreysAI-coder", "cursor-agent"),
+      "composer-2.5",
+    );
+    const out = await runAgentWithOptionalOpenAiFallback(
+      runner,
+      {
+        driverId: "openai-compatible",
+        driverEntry: {
+          id: "openai-compatible",
+          kind: "openai-compatible",
+          endpoint: "http://127.0.0.1:19999/v1",
+        },
+        cwd: ".",
+        prompt: "p",
+        model: "humphreysAI-coder",
+        logPath: "/tmp/x",
+      },
+      settings,
+      job,
+      "reviewing",
+      async () => undefined,
+    );
+    assert.equal(out.code, 0);
+    assert.deepEqual(seen, [
+      { driverId: "openai-compatible", model: "humphreysAI-coder" },
+      { driverId: "cursor-agent", model: "composer-2.5" },
+    ]);
+  });
+
+  it("fallback uses auto when no cloud stage model is configured and the cloud driver supports it", async () => {
+    const settings = await loadSettings(path.join(os.tmpdir(), `oa-fb-auto-${Date.now()}`));
+    const job = { driverId: "cursor-agent", reviewRound: 1, model: "local-id" } as JobRecord;
+    assert.equal(
+      cloudFallbackModelForStage(settings, job, "reviewing", "local-id", "cursor-agent"),
+      "auto",
+    );
+  });
+
+  it("validateJobDriverRouting resolves settings-default auto when rereview/fix are routed to openai-compatible", async () => {
+    const dataDir = path.join(os.tmpdir(), `oa-auto-settings-${Date.now()}`);
+    await mkdir(dataDir, { recursive: true });
+    const settings = await loadSettings(dataDir);
+    settings.drivers = settings.drivers.map((d) =>
+      d.id === "openai-compatible" ? { ...d, endpoint: "http://127.0.0.1:8080/v1" } : d,
+    );
+    settings.stageDrivers = {
+      ...settings.stageDrivers,
+      rereview: "openai-compatible",
+      fix: "openai-compatible",
+    };
+    // Default settings.stageModels.rereview/fix are "auto". Must not throw; job creation resolves them.
+    validateJobDriverRouting(settings, { driver: "cursor-agent" });
+    const resolved = resolveStageModelsForJob(
+      {
+        host: "127.0.0.1",
+        port: 9473,
+        token: "t",
+        dataDir,
+        notifyEmail: null,
+        resendApiKey: null,
+        defaultModel: "composer-2.5",
+        dryRun: true,
+        defaultCodeRepoPath: null,
+      },
+      settings,
+      { repoPath: "/r", branch: "b", promptFile: "/p" },
+      "cursor-agent",
+    );
+    assert.equal(resolved.review, "composer-2.5");
+    assert.equal(resolved.rereview, "composer-2.5");
+    assert.equal(resolved.fix, "composer-2.5");
+    assert.notEqual(resolved.rereview, "auto");
+    assert.notEqual(resolved.fix, "auto");
+  });
+
+  it("validateJobDriverRouting still rejects an explicit auto model on an openai-compatible stage", async () => {
+    const dataDir = path.join(os.tmpdir(), `oa-auto-explicit-${Date.now()}`);
+    await mkdir(dataDir, { recursive: true });
+    const settings = await loadSettings(dataDir);
+    settings.drivers = settings.drivers.map((d) =>
+      d.id === "openai-compatible" ? { ...d, endpoint: "http://127.0.0.1:8080/v1" } : d,
+    );
+    assert.throws(
+      () =>
+        validateJobDriverRouting(settings, {
+          driver: "cursor-agent",
+          stageDrivers: { rereview: "openai-compatible" },
+          stageModels: { rereview: "auto" },
+        }),
+      /auto.*is not supported for driver openai-compatible/,
+    );
   });
 });

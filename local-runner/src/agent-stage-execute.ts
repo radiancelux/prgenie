@@ -2,6 +2,7 @@ import type { AgentRunner, AgentRunOptions } from "./agent.js";
 import type { JobRecord } from "./types.js";
 import type { RunnerSettings } from "./settings.js";
 import { resolveDriverEntryOrDefault } from "./job-drivers.js";
+import { cloudFallbackModelForStage } from "./job-models.js";
 import { OpenAiContextOverflowError } from "./openai-compatible-context.js";
 import { OpenAiCompatibleRequestError } from "./drivers/openai-compatible.js";
 import { outputFormatForDriverKind } from "./job-drivers.js";
@@ -62,10 +63,20 @@ export async function runAgentWithOptionalOpenAiFallback(
     ];
     const cloud = resolveDriverEntryOrDefault(settings, cloudDriverId);
     if (!cloud) throw err;
+    const stage =
+      stageLabel === "building" || stageLabel === "fixing" || stageLabel === "reviewing"
+        ? stageLabel
+        : "reviewing";
+    const fallbackModel = cloudFallbackModelForStage(settings, job, stage, opts.model, cloud.kind);
+    await appendLog(
+      `[runner] openai-compatible fallback model for ${stageLabel}: ${fallbackModel} (not ${opts.model})
+`,
+    );
     const fallbackOpts: AgentRunOptions = {
       ...opts,
       driverId: cloudDriverId,
       driverEntry: cloud,
+      model: fallbackModel,
       outputFormat: outputFormatForDriverKind(cloud.kind),
     };
     return tryRun(fallbackOpts);

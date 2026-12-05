@@ -444,6 +444,7 @@ export async function createJob(
       promptFile: promptFile || "",
       model: args.model,
       stageModels: args.stageModels,
+      stageDrivers: args.stageDrivers,
       driver: driverId,
     } as JobInput,
     driverId,

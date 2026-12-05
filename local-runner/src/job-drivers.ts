@@ -138,15 +138,43 @@ export function validateJobDriverRouting(
 
   const sm = args.stageModels;
   const legacy = args.model?.trim();
+  const settingsModels = settings.stageModels;
+  const resolved: Record<StageDriverKey, string | undefined> = {
+    build:
+      sm?.build?.trim() ||
+      legacy ||
+      settingsModels?.build?.trim() ||
+      settings.defaultModel?.trim() ||
+      undefined,
+    review:
+      sm?.review?.trim() ||
+      legacy ||
+      settingsModels?.review?.trim() ||
+      settingsModels?.build?.trim() ||
+      settings.defaultModel?.trim() ||
+      undefined,
+    rereview: sm?.rereview?.trim() || legacy || settingsModels?.rereview?.trim() || "auto",
+    fix: sm?.fix?.trim() || legacy || settingsModels?.fix?.trim() || "auto",
+    challenger: sm?.challenger?.trim() || settingsModels?.challenger?.trim() || "auto",
+  };
   for (const key of STAGE_KEYS) {
     const driverId = stageDrivers[key];
     const entry = findDriverEntry(settings, driverId);
     if (!entry) continue;
-    const model =
+    if (driverSupportsAutoForKind(entry.kind)) continue;
+    const explicit =
       sm?.[key]?.trim() ||
       (legacy && (key === "build" || key === "review") ? legacy : undefined) ||
       undefined;
-    if (model === "auto" && !driverSupportsAutoForKind(entry.kind)) {
+    // Explicit "auto" on a driver that cannot resolve it is always rejected.
+    // Settings-default / builtin auto on rereview, fix, or challenger is resolved
+    // at job creation to the review or build model (see resolveStageModelsForJob).
+    if (explicit === "auto") {
+      throw new ValidationError(
+        `stageModels.${key} model "auto" is not supported for driver ${driverId}`,
+      );
+    }
+    if (resolved[key] === "auto" && (key === "build" || key === "review")) {
       const routed = args.stageDrivers?.[key] != null || settings.stageDrivers?.[key] != null;
       if (routed || driverId !== jobDriver) {
         throw new ValidationError(
