@@ -55,6 +55,7 @@ import {
   challengerDriverIdForJob,
   driverIdForActiveStage,
   outputFormatForDriverKind,
+  resolveDriverEntryOrDefault,
 } from "./job-drivers.js";
 import {
   fileFollowUps,
@@ -697,8 +698,7 @@ function stageAgentBinding(
   const driverId = opts?.challenger
     ? challengerDriverIdForJob(job, settings)
     : driverIdForActiveStage(job, settings, stage);
-  const driverEntry =
-    findDriverEntry(settings, driverId) ?? findDriverEntry(settings, "cursor-agent");
+  const driverEntry = resolveDriverEntryOrDefault(settings, driverId);
   if (!driverEntry) {
     throw new Error(`Unknown driver: ${driverId}`);
   }
@@ -1003,8 +1003,7 @@ async function runJobLoopInner(
     }
     const settings = await loadSettings(config.dataDir);
     let baseSettings = baseRefSettingsForJob(job, settings);
-    const jobDriver =
-      findDriverEntry(settings, job.driverId) ?? findDriverEntry(settings, "cursor-agent");
+    const jobDriver = resolveDriverEntryOrDefault(settings, job.driverId);
     if (!jobDriver) {
       job.error = `Unknown driver: ${job.driverId}`;
       await setStage(config, job, "failed", control, callbacks);

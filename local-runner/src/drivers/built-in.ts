@@ -376,7 +376,15 @@ export function driverKindHasImplementation(kind: DriverKind): boolean {
   return kind !== "custom" && kind in BY_KIND;
 }
 
+export function builtInDriverEntry(id: string): DriverEntry | null {
+  if (!BUILT_IN[id]) return null;
+  const kind = (id in BY_KIND ? id : "custom") as DriverKind;
+  return { id, kind };
+}
+
 export function getAgentDriverForEntry(entry: DriverEntry): AgentDriver | null {
+  // Prefer id so test-only / alias built-ins (slow-dry-run) work even when kind is "custom".
+  if (BUILT_IN[entry.id]) return BUILT_IN[entry.id];
   if (entry.kind === "custom") return null;
   return BY_KIND[entry.kind] ?? null;
 }

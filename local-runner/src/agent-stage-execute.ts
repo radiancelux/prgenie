@@ -1,7 +1,7 @@
 import type { AgentRunner, AgentRunOptions } from "./agent.js";
 import type { JobRecord } from "./types.js";
 import type { RunnerSettings } from "./settings.js";
-import { findDriverEntry } from "./settings.js";
+import { resolveDriverEntryOrDefault } from "./job-drivers.js";
 import { OpenAiContextOverflowError } from "./openai-compatible-context.js";
 import { OpenAiCompatibleRequestError } from "./drivers/openai-compatible.js";
 import { outputFormatForDriverKind } from "./job-drivers.js";
@@ -60,7 +60,7 @@ export async function runAgentWithOptionalOpenAiFallback(
         at: new Date().toISOString(),
       },
     ];
-    const cloud = findDriverEntry(settings, cloudDriverId);
+    const cloud = resolveDriverEntryOrDefault(settings, cloudDriverId);
     if (!cloud) throw err;
     const fallbackOpts: AgentRunOptions = {
       ...opts,

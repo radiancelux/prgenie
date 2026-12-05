@@ -2,7 +2,7 @@ import type { JobInput, JobRecord } from "./types.js";
 import type { RunnerSettings, StageDriverDefaults } from "./settings.js";
 import { findDriverEntry, normalizeStageDrivers } from "./settings.js";
 import { ValidationError } from "./validation-error.js";
-import { driverKindHasImplementation } from "./drivers/built-in.js";
+import { builtInDriverEntry, driverKindHasImplementation } from "./drivers/built-in.js";
 import { driverSupportsAutoForKind } from "./job-models.js";
 
 export type StageDriverKey = keyof StageDriverDefaults;
@@ -66,6 +66,25 @@ export function challengerDriverIdForJob(job: JobRecord, settings: RunnerSetting
 export function outputFormatForDriverKind(kind: string): "stream-json" | "text" {
   if (kind === "local-model" || kind === "openai-compatible") return "text";
   return "stream-json";
+}
+
+/** Settings entry, or a built-in id (including test-only `slow-dry-run`) not listed in settings. */
+export function resolveDriverEntry(
+  settings: RunnerSettings,
+  driverId: string,
+): NonNullable<ReturnType<typeof findDriverEntry>> | null {
+  return findDriverEntry(settings, driverId) ?? builtInDriverEntry(driverId);
+}
+
+export function resolveDriverEntryOrDefault(
+  settings: RunnerSettings,
+  driverId: string,
+): NonNullable<ReturnType<typeof findDriverEntry>> | null {
+  return (
+    resolveDriverEntry(settings, driverId) ??
+    findDriverEntry(settings, "cursor-agent") ??
+    builtInDriverEntry("cursor-agent")
+  );
 }
 
 /** Validates configured driver ids and openai endpoint / auto routing at job start. */
