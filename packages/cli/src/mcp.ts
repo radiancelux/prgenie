@@ -56,7 +56,6 @@ import {
   evaluateAndStoreExportGate,
   bindSteward,
   listStewardBindings,
-  runLoopCi,
   stewardNext,
   updateLocalPr,
   type CommentRole,
@@ -65,6 +64,7 @@ import {
 } from "@prgenie/core";
 
 import { writeSync } from "node:fs";
+import { runOrPollCi } from "./mcp-ci-run.js";
 import type { Readable } from "node:stream";
 import {
   assertMcpCiPlanNotFullSuite,
@@ -439,26 +439,19 @@ export async function handleTool(
           reason: ["MCP args.checks"],
         });
       }
-      const loopId = (await getLocalPr(cwd, String(args.id ?? ""))).id;
-      assertLoopNotCancelled(cwd, loopId);
+      const loop = await refreshLocalPrHead(cwd, String(args.id ?? ""));
+      assertLoopNotCancelled(cwd, loop.id);
       mcpProgress?.report("run_ci selecting checks");
-      const card = createProgressCardSink((line) => process.stderr.write(`${line}\n`));
-      const result = await runLoopCi(cwd, loopId, {
+      return runOrPollCi(cwd, loop, args.runId, args.waitMs, {
         failingChecks: failing,
         failFast: args.failFast === false ? false : undefined,
         parallel: args.parallel === false ? false : undefined,
         skipCache: args.skipCache === true,
         signal: options.signal,
         onProgress: (event) => {
-          card.onProgress(event);
           mcpProgress?.onCiProgress(event);
         },
       });
-      // Reinforce after selection landed on the result (printable plan).
-      if (result.selection) {
-        assertMcpCiPlanNotFullSuite(result.selection);
-      }
-      return { ...result, progressCard: card.card() };
     }
     case "clear_loop_cancel": {
       const loopId = (await getLocalPr(cwd, String(args.id ?? ""))).id;
@@ -1078,13 +1071,24 @@ export const tools = [
   {
     name: "run_ci",
     description:
-      "Implementor preflight / CI-resume: run the same smart local CI shepherd will run (path-selected; confident package paths → scoped lint/typecheck/unit; unmappable/hard-config → skip with printable reason — never root monorepo pnpm test / full suite). Runs in the loop worktreePath (never a stale Cursor plugin install). Returns allPassed, checks, selection `{ checks[], reason[] }` (print both; empty checks + skipped means intentional skip), cwd (path CI ran in), and a progressCard. Streams MCP progress/heartbeats so long runs do not die with -32001; refuses stale full-suite plans at the MCP boundary. When selection is confident/packageScoped, do not substitute whole-repo pnpm test. When skipped, do not escalate to full suite — record the reason or run touched-package tests only. Fail-fast stops after the first package suite fail. Fix failures in the worktree before set_status ready or returning from a gate resume. On CI-resume pass failingChecks so those run even if the smart set would omit them. Cancel is abort_ci / loop panel Cancel (shared abort token). Skip only when the toolchain cannot run or selection skipped — say so; do not skip a flaky failure.",
+      "Implementor preflight / CI-resume: run the same smart local CI shepherd will run (path-selected; confident package paths → scoped lint/typecheck/unit; unmappable/hard-config → skip with printable reason — never root monorepo pnpm test / full suite). Runs in the loop worktreePath (never a stale Cursor plugin install). If status is `running`, poll run_ci with the same id and returned runId; missing allPassed is not a failure. Only `completed` returns allPassed, checks, selection `{ checks[], reason[] }` (print both; empty checks + skipped means intentional skip), cwd (path CI ran in), and a progressCard. Streams MCP progress/heartbeats when a progress token is available; refuses stale full-suite plans at the MCP boundary. When selection is confident/packageScoped, do not substitute whole-repo pnpm test. When skipped, do not escalate to full suite — record the reason or run touched-package tests only. Fail-fast stops after the first package suite fail. Fix failures in the worktree before set_status ready or returning from a gate resume. On CI-resume pass failingChecks so those run even if the smart set would omit them. Cancel is abort_ci / loop panel Cancel (shared abort token). Skip only when the toolchain cannot run or selection skipped — say so; do not skip a flaky failure.",
     inputSchema: {
       type: "object",
       required: ["id"],
       properties: {
         id: { type: "string" },
         cwd: { type: "string" },
+        runId: {
+          type: "string",
+          description:
+            "Poll the latest run on this HEAD. If status is running, call run_ci again with id and runId; never treat running as passed. Polls do not start checks.",
+        },
+        waitMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: 15000,
+          description: "Initial wait before returning running and runId (default 15000 ms).",
+        },
         failingChecks: {
           description: "Checks that must run on CI-resume (names or comma-separated string).",
         },
