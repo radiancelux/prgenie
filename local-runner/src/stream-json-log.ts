@@ -162,37 +162,70 @@ export type AgentLogBlock =
   | { kind: "plain"; text: string }
   | { kind: "error"; text: string };
 
-export type ShellToolTracker = {
-  open: { summary: string; detail: string; startedAtMs: number } | null;
+export type ShellCommandOutcome = "success" | "error" | "timeout";
+
+export type ShellCommandRecord = {
+  command: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  durationMs: number;
+  outcome: ShellCommandOutcome;
+  errorText: string | null;
 };
 
-/** Track the in-flight shell tool_call from stream-json lines (watchdog + dashboard hints). */
+export type ShellToolTracker = {
+  open: { summary: string; detail: string; command: string; startedAtMs: number } | null;
+};
+
+function classifyShellOutcome(err: string | null): ShellCommandOutcome {
+  if (!err) return "success";
+  if (/timeout|timed out|deadline|exceeded.*limit/i.test(err)) return "timeout";
+  return "error";
+}
+
+/** Track shell tool_call lifecycle from stream-json lines (watchdog, dashboard, test-loop detector). */
 export function trackShellToolLine(
   tracker: ShellToolTracker,
   line: string,
   nowMs = Date.now(),
-): void {
+): ShellCommandRecord | null {
   const t = line.trim();
-  if (!t.startsWith("{")) return;
+  if (!t.startsWith("{")) return null;
   let ev: Record<string, unknown>;
   try {
     ev = JSON.parse(t) as Record<string, unknown>;
   } catch {
-    return;
+    return null;
   }
-  if (ev.type !== "tool_call") return;
+  if (ev.type !== "tool_call") return null;
   const tc = ev.tool_call as Record<string, unknown> | undefined;
-  if (!tc) return;
-  const { kind, args } = toolPayload(tc);
-  if (kind !== "shell") return;
+  if (!tc) return null;
+  const { kind, args, result } = toolPayload(tc);
+  if (kind !== "shell") return null;
   const subtype = String(ev.subtype ?? "");
   if (subtype === "started") {
     const summary = summarizeToolArgs("shell", args);
-    const detail = typeof args.command === "string" ? args.command : summary;
-    tracker.open = { summary, detail, startedAtMs: nowMs };
-  } else if (subtype === "completed") {
-    tracker.open = null;
+    const command = typeof args.command === "string" ? args.command : summary;
+    const detail = command;
+    tracker.open = { summary, detail, command, startedAtMs: nowMs };
+    return null;
   }
+  if (subtype === "completed") {
+    const open = tracker.open;
+    tracker.open = null;
+    if (!open) return null;
+    const errorText = formatToolError(result);
+    const outcome = classifyShellOutcome(errorText);
+    return {
+      command: open.command,
+      startedAtMs: open.startedAtMs,
+      endedAtMs: nowMs,
+      durationMs: Math.max(0, nowMs - open.startedAtMs),
+      outcome,
+      errorText,
+    };
+  }
+  return null;
 }
 
 export function formatElapsedCompact(ms: number): string {
