@@ -1,5 +1,6 @@
 import { CODE_ARCHITECT_PLAN_SECTION } from "./architect-plan.js";
 import { CODE_REVIEW_BLAST_RADIUS_SECTION } from "./blast-radius-review.js";
+import { CODE_E2E_TEST_LOOP_GUIDANCE_SECTION } from "./e2e-test-loop-guidance.js";
 import { CODE_PROVE_IT_WORKS_SECTION } from "./prove-it-works.js";
 
 /** Placeholder when a dry-run code job starts without a prompt file (#195). */
@@ -17,6 +18,8 @@ When creating the PR, always use a draft PR:
 Add \`--repo owner/repo\` when the default remote repo is not configured in this checkout.
 
 Do not merge. Do not force-push to main/master.
+
+${CODE_E2E_TEST_LOOP_GUIDANCE_SECTION}
 
 ${CODE_PROVE_IT_WORKS_SECTION}`;
 
@@ -60,5 +63,7 @@ Resolve these merge conflicts first, by finishing this merge — do not rebase, 
 }
 
 export const DEFAULT_FIX_PROMPT = `${DEFAULT_FIX_PROMPT_BODY}
+
+${CODE_E2E_TEST_LOOP_GUIDANCE_SECTION}
 
 ${CODE_PROVE_IT_WORKS_SECTION}`;

@@ -277,6 +277,9 @@ export type WatchdogState = {
   recoveryAttemptsUsed: number;
   lastRecoveryAt: string | null;
   lastStallReason: string | null;
+  /** Last test-loop thrash diagnostic (#306), if the runner intervened during build/fix. */
+  lastTestLoopDiagnostic?: string | null;
+  testLoopSteerAt?: string | null;
 };
 
 /** Live dashboard hints while a stage runs (cleared between stages). */

@@ -9,6 +9,8 @@ import {
   summarizeToolArgs,
   toolPayload,
   toolStepLabel,
+  trackShellToolLine,
+  type ShellToolTracker,
 } from "./stream-json-log.js";
 
 describe("stream-json log formatting", () => {
@@ -122,6 +124,27 @@ describe("stream-json log formatting", () => {
       '{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"blender -b"}}}}',
     ].join("\n");
     assert.doesNotMatch(formatAgentLogTailHtml(raw), /agent-tool-running-meta/);
+  });
+
+  it("emits completed shell command records for the test-loop detector (#306)", () => {
+    const tracker: ShellToolTracker = { open: null };
+    const t0 = 1_000_000;
+    trackShellToolLine(
+      tracker,
+      '{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"pnpm test:e2e"}}}}',
+      t0,
+    );
+    assert.ok(tracker.open);
+    const done = trackShellToolLine(
+      tracker,
+      '{"type":"tool_call","subtype":"completed","tool_call":{"shellToolCall":{"args":{"command":"pnpm test:e2e"},"result":{"error":{"modelVisibleError":"command timed out"}}}}}',
+      t0 + 12 * 60_000,
+    );
+    assert.equal(tracker.open, null);
+    assert.ok(done);
+    assert.equal(done!.durationMs, 12 * 60_000);
+    assert.equal(done!.outcome, "timeout");
+    assert.equal(done!.command, "pnpm test:e2e");
   });
 
   it("summarizes shell commands", () => {

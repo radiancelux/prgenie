@@ -1,6 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import type { RunnerConfig } from "./config.js";
 import { AgentRunner } from "./agent.js";
+import { getAgentDriverForEntry } from "./drivers/built-in.js";
 import {
   fetchLatestPrCommentId,
   fetchLatestPrReviewId,
@@ -86,7 +87,18 @@ import { adoptRaisedWatchdog } from "./watchdog-extend.js";
 import { baseBranchName, baseBranchPromptSection, syncJobBase } from "./pr-base.js";
 import { isComputeJob } from "./job-type-watchdog.js";
 import { createProcessActivitySampler } from "./watchdog-process-activity.js";
+import {
+  CODE_E2E_TEST_LOOP_GUIDANCE_SECTION,
+  promptIncludesE2eTestLoopGuidance,
+  TEST_LOOP_THRASH_STEER,
+} from "./e2e-test-loop-guidance.js";
 import { trackShellToolLine, type ShellToolTracker } from "./stream-json-log.js";
+import {
+  createTestLoopDetectorState,
+  noteCodeProgress,
+  onTestLoopShellCompleted,
+  type TestLoopDetectorState,
+} from "./test-loop-detector.js";
 import {
   challengerModelForJob,
   modelForActiveStage,
@@ -368,6 +380,11 @@ async function runAgentStage(
   job.watchdog.stageStartedAt = new Date().toISOString();
   job.watchdog.lastActivityAt = job.watchdog.stageStartedAt;
   job.runtime = { waitMode: "agent" };
+  const testLoopStage = stage === "building" || stage === "fixing";
+  const testLoopDetector: TestLoopDetectorState | null =
+    testLoopStage && !isDocsJob(job) ? createTestLoopDetectorState(null) : null;
+  let agentPrompt = opts.prompt;
+  let testLoopSteerPass = 0;
   const shellTracker: ShellToolTracker = { open: null };
   const procSampler = isComputeJob(job)
     ? createProcessActivitySampler({ now: timing?.now ?? Date.now })
@@ -400,69 +417,123 @@ async function runAgentStage(
   await persistJob(config, job, control);
 
   const clock = timing?.now ?? Date.now;
-  const wd = await runAgentWithWatchdog(
-    {
-      ...timing,
-      policy,
-      refreshPolicy: () => refreshExtendedWatchdog(config, job),
-      killChild: () => runner.kill(),
-      pollActivity: procSampler
-        ? () => {
-            const sample = procSampler.sample(runner.agentRootPid());
-            if (sample.active) syncRuntime(sample);
-            return sample.active;
+  let testLoopFailDiagnostic: string | null = null;
+  let wd!: Awaited<ReturnType<typeof runAgentWithWatchdog<{ code: number; output: string }>>>;
+
+  agentLoop: while (true) {
+    let shellQueue: Promise<void> = Promise.resolve();
+    const interventionRef = { kind: null as "steer" | "fail" | null };
+    wd = await runAgentWithWatchdog(
+      {
+        ...timing,
+        policy,
+        refreshPolicy: () => refreshExtendedWatchdog(config, job),
+        killChild: () => runner.kill(),
+        pollActivity: procSampler
+          ? () => {
+              const sample = procSampler.sample(runner.agentRootPid());
+              if (sample.active) syncRuntime(sample);
+              return sample.active;
+            }
+          : undefined,
+        onActivity: () => {
+          job.watchdog!.lastActivityAt = new Date().toISOString();
+          const t = clock();
+          if (t - lastRuntimePersist >= 2_000) {
+            lastRuntimePersist = t;
+            void persistJob(config, job, control).catch(() => undefined);
           }
-        : undefined,
-      onActivity: () => {
-        job.watchdog!.lastActivityAt = new Date().toISOString();
-        const t = clock();
-        if (t - lastRuntimePersist >= 2_000) {
-          lastRuntimePersist = t;
-          void persistJob(config, job, control).catch(() => undefined);
+        },
+        onStall: (reason) => {
+          job.watchdog!.lastStallReason = reason;
+        },
+        onRecovery: () => {
+          job.watchdog!.recoveryAttemptsUsed += 1;
+          job.watchdog!.lastRecoveryAt = new Date().toISOString();
+        },
+      },
+      async (tap) => {
+        const onLine = (line: string) => {
+          tap(line);
+          const wasOpen = shellTracker.open;
+          const shellDone = trackShellToolLine(shellTracker, line, clock());
+          syncRuntime();
+          job.watchdog!.lastActivityAt = new Date().toISOString();
+          if (shellTracker.open !== wasOpen) {
+            lastRuntimePersist = clock();
+            void persistJob(config, job, control).catch(() => undefined);
+          }
+          if (shellDone && testLoopDetector && !interventionRef.kind) {
+            shellQueue = shellQueue
+              .then(async () => {
+                if (interventionRef.kind) return;
+                const head = await readHeadSha(opts.cwd).catch(() => null);
+                noteCodeProgress(testLoopDetector, head);
+                const action = onTestLoopShellCompleted(testLoopDetector, shellDone);
+                if (action.kind === "none") return;
+                interventionRef.kind = action.kind;
+                job.watchdog!.lastTestLoopDiagnostic = action.diagnostic;
+                if (action.kind === "steer") {
+                  job.watchdog!.testLoopSteerAt = new Date().toISOString();
+                  control.pushSteer(TEST_LOOP_THRASH_STEER);
+                  JobControl.syncSteerQueueForPersist(job, control);
+                  await runnerLog(undefined, job, `[runner] ${action.diagnostic}`);
+                  getAgentDriverForEntry(opts.driverEntry)?.steer?.(TEST_LOOP_THRASH_STEER, {
+                    appendLog: (text: string) =>
+                      appendFile(job.logPath, text, "utf8").catch(() => undefined),
+                  });
+                } else {
+                  testLoopFailDiagnostic = action.diagnostic;
+                  await runnerLog(undefined, job, `[runner] ${action.diagnostic}`);
+                }
+                runner.kill();
+              })
+              .catch(() => undefined);
+          }
+        };
+        runner.on("line", onLine);
+        try {
+          const prompt = currentJobEnv()?.ghAccount
+            ? withGhAccountPromptRule(agentPrompt)
+            : agentPrompt;
+          const runOpts = { ...opts, prompt, model };
+          const run = () =>
+            runAgentWithOptionalOpenAiFallback(runner, runOpts, settings, job, stage, (line) =>
+              appendFile(job.logPath, line, "utf8").catch(() => undefined),
+            );
+          const ctx = currentJobEnv();
+          const result =
+            !agentEnv && !ctx?.agentEnv
+              ? await run()
+              : await runWithJobEnv(
+                  {
+                    ...(ctx ?? {}),
+                    env: { ...(ctx?.env ?? {}), ...(ctx?.agentEnv ?? {}), ...agentEnv },
+                  },
+                  run,
+                );
+          await shellQueue;
+          return result;
+        } finally {
+          await shellQueue;
+          runner.off("line", onLine);
+          job.runtime = null;
         }
       },
-      onStall: (reason) => {
-        job.watchdog!.lastStallReason = reason;
-      },
-      onRecovery: () => {
-        job.watchdog!.recoveryAttemptsUsed += 1;
-        job.watchdog!.lastRecoveryAt = new Date().toISOString();
-      },
-    },
-    async (tap) => {
-      const onLine = (line: string) => {
-        tap(line);
-        const wasOpen = shellTracker.open;
-        trackShellToolLine(shellTracker, line, clock());
-        syncRuntime();
-        job.watchdog!.lastActivityAt = new Date().toISOString();
-        if (shellTracker.open !== wasOpen) {
-          lastRuntimePersist = clock();
-          void persistJob(config, job, control).catch(() => undefined);
-        }
-      };
-      runner.on("line", onLine);
-      try {
-        const prompt = currentJobEnv()?.ghAccount
-          ? withGhAccountPromptRule(opts.prompt)
-          : opts.prompt;
-        const runOpts = { ...opts, prompt, model };
-        const run = () =>
-          runAgentWithOptionalOpenAiFallback(runner, runOpts, settings, job, stage, (line) =>
-            appendFile(job.logPath, line, "utf8").catch(() => undefined),
-          );
-        const ctx = currentJobEnv();
-        if (!agentEnv && !ctx?.agentEnv) return await run();
-        return await runWithJobEnv(
-          { ...(ctx ?? {}), env: { ...(ctx?.env ?? {}), ...(ctx?.agentEnv ?? {}), ...agentEnv } },
-          run,
-        );
-      } finally {
-        runner.off("line", onLine);
-        job.runtime = null;
-      }
-    },
-  );
+    );
+
+    if (testLoopFailDiagnostic) {
+      job.error = setJobError(job.error, testLoopFailDiagnostic);
+      return null;
+    }
+    if (interventionRef.kind === "steer" && testLoopSteerPass < 1 && testLoopDetector && wd.ok) {
+      testLoopSteerPass += 1;
+      agentPrompt = `${agentPrompt}\n\n--- steer ---\n${TEST_LOOP_THRASH_STEER}`;
+      shellTracker.open = null;
+      continue agentLoop;
+    }
+    break agentLoop;
+  }
 
   await runAfterAgentStageHook();
   // Attribute this stage's tokens (#280) before anything can return.
@@ -518,6 +589,17 @@ async function runnerLog(cb: JobCallbacks | undefined, job: JobRecord, line: str
 
 const PROVE_EVIDENCE_FAIL =
   "Stage finished without PROVE: EVIDENCE (run the real artifact/tests and include command + output in the agent message).";
+
+/** Custom prompt files do not include default sections; append E2E guidance for code jobs (#306). */
+function withCustomE2eTestLoopGuidance(
+  prompt: string,
+  job: JobRecord,
+  promptFile: string | undefined | null,
+): string {
+  if (isDocsJob(job) || !promptFile?.trim()) return prompt;
+  if (promptIncludesE2eTestLoopGuidance(prompt)) return prompt;
+  return `${prompt}\n\n${CODE_E2E_TEST_LOOP_GUIDANCE_SECTION}`;
+}
 
 /** Default building-stage implementor prompt (docs template or code). Architect + prove sections live in defaults (#247). */
 function buildingImplementFallback(job: JobRecord): string {
@@ -766,7 +848,7 @@ export async function runFixStage(
     }
   }
   const fixDefault = isDocsJob(job) ? resolveDocsFixPrompt() : DEFAULT_FIX_PROMPT;
-  const fixPrompt = await readPromptFile(
+  let fixPrompt = await readPromptFile(
     "fixPromptFile",
     job.input.fixPromptFile ?? "",
     fixDefault,
@@ -774,6 +856,7 @@ export async function runFixStage(
     job,
     callbacks,
   );
+  fixPrompt = withCustomE2eTestLoopGuidance(fixPrompt, job, job.input.fixPromptFile);
   const fixSteer = control.drainSteer();
   const prLabel = job.dryRun ? "(dry run — simulated PR)" : String(job.prUrl);
   const conflictSection =
@@ -1093,6 +1176,7 @@ async function runJobLoopInner(
             job,
             callbacks,
           );
+          prompt = withCustomE2eTestLoopGuidance(prompt, job, job.input.promptFile);
         }
         const inputBase = baseBranchName(job.input.base);
         if (inputBase) {
